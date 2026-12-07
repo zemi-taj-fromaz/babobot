@@ -30,3 +30,10 @@
 *.exe
 *.out
 *.app
+
+# Build output
+build/
+cmake-build-*/
+
+# Recorded sessions (large, local data)
+logs/
