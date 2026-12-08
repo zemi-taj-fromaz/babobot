@@ -13,6 +13,11 @@
 
 namespace babo {
 
+// Every payload returned by LogReader is followed by at least this many
+// readable bytes. SIMD parsers (simdjson) read past the end of their input in
+// 64-byte blocks; with this guarantee they can parse in place, without a copy.
+inline constexpr size_t kPayloadPadding = 64;
+
 struct Record {
     int64_t t;
     EventType type;

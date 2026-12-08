@@ -42,7 +42,7 @@ int64_t Connection::log(EventType type, std::string_view payload, WsOp op) {
 
 void Connection::start() {
     const std::string port = std::to_string(cfg_.port);
-    log(EventType::TcpConnecting, "host=" + cfg_.host + " port=" + port);
+    log(EventType::TcpConnecting, "venue=" + cfg_.venue + " host=" + cfg_.host + " port=" + port);
 
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;

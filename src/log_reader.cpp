@@ -31,11 +31,13 @@ bool LogReader::read_more() {
         end_ -= begin_;
         begin_ = 0;
     }
-    if (end_ == buf_.size()) buf_.resize(buf_.size() * 2);  // record bigger than the buffer
+    // Never fill the last kPayloadPadding bytes, so any record (which ends at
+    // or before end_) is followed by that many readable bytes.
+    if (buf_.size() - end_ <= kPayloadPadding) buf_.resize(buf_.size() * 2);  // big record
 
     ssize_t n;
     do {
-        n = ::read(fd_, buf_.data() + end_, buf_.size() - end_);
+        n = ::read(fd_, buf_.data() + end_, buf_.size() - end_ - kPayloadPadding);
     } while (n < 0 && errno == EINTR);
     if (n < 0) throw std::runtime_error(std::string("log read: ") + std::strerror(errno));
     end_ += size_t(n);

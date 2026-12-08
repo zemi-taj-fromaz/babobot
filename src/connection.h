@@ -24,6 +24,7 @@ public:
     enum class State { Connecting, TlsHandshake, WsHandshake, Open, Closed };
 
     struct Config {
+        std::string venue;  // logged on tcp_connecting so the decoder knows which parser to use
         std::string host;
         uint16_t port = 443;
         std::string path = "/";
