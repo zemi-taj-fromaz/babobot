@@ -1,14 +1,22 @@
-// babobot - steps 1 and 2.
+// babobot - steps 1 to 3.
 //
-// Thread 1 (main): networking + logging. One thread, no async: a hand-written
-//   poll() loop drives the connection, and every event (TCP open/close, TLS,
-//   HTTP upgrade, every WebSocket message in and out) is appended to a binary
-//   log with a local timestamp.
-// Thread 2: follows the log file as it grows and feeds every record to the
-//   state machine, which prints the timestamp and mid price.
-// The two threads share nothing but the file (and a "recorder finished" flag).
+// Live mode (default):
+//   Thread 1 (main): networking + logging. One thread, no async: a
+//     hand-written poll() loop drives the connection, and every event (TCP
+//     open/close, TLS, HTTP upgrade, every WebSocket message in and out) is
+//     appended to a binary log with a local timestamp.
+//   Thread 2: follows the log file as it grows and feeds every record to the
+//     state machine, which prints the timestamp and mid price.
+//   The two threads share nothing but the file (and a "recorder finished" flag).
 //
-// Usage: babobot [--log PATH] [COIN ...]      (default coin: BTC)
+// Replay mode (--replay FILE): only thread 2's code, on a finished recording,
+//   with no network. Its stdout must be byte-for-byte identical to the live
+//   run's stdout (scripts/check_replay.sh checks this).
+//
+// Usage:
+//   babobot [--log PATH] [--debug-disconnect-after SECONDS] [COIN ...]
+//   babobot --replay FILE
+// State machine output goes to stdout; status messages go to stderr.
 // Read a log as text with: babodump FILE
 
 #include "connection.h"
@@ -25,6 +33,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <exception>
 #include <memory>
@@ -51,9 +60,18 @@ constexpr auto kIdleSleep = std::chrono::microseconds(100);
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
-// Thread 2: tail the log and feed the state machine. Stops once the recorder
-// has finished AND every record it wrote has been processed.
-void run_state_machine(const std::string& path, const std::atomic<bool>& recorder_done) {
+struct ReadStats {
+    uint64_t records = 0;
+    uint64_t bytes = 0;
+    size_t incomplete_tail = 0;  // bytes of a half-written last record
+    bool ok = false;
+};
+
+// Thread 2 (and the whole of replay mode): read the log and feed the state
+// machine. Stops once the writer has finished AND every record it wrote has
+// been processed. In replay, `writer_done` is true from the start.
+ReadStats run_state_machine(const std::string& path, const std::atomic<bool>& writer_done) {
+    ReadStats stats;
     try {
         LogReader reader(path);
         StateMachine sm(stdout);
@@ -65,16 +83,44 @@ void run_state_machine(const std::string& path, const std::atomic<bool>& recorde
                 idle = 0;
                 continue;
             }
-            if (recorder_done.load(std::memory_order_acquire)) {
+            if (writer_done.load(std::memory_order_acquire)) {
                 while (reader.next(rec)) sm.update(rec);  // drain the tail
-                return;
+                break;
             }
             if (++idle > kSpinsBeforeSleep) std::this_thread::sleep_for(kIdleSleep);
         }
+        std::fflush(stdout);
+        stats.records = reader.records_read();
+        stats.bytes = reader.bytes_read();
+        stats.incomplete_tail = reader.pending_bytes();
+        stats.ok = true;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "state machine thread: %s\n", e.what());
+        std::fprintf(stderr, "state machine: %s\n", e.what());
         g_stop = 1;
     }
+    return stats;
+}
+
+void warn_incomplete_tail(const ReadStats& s) {
+    if (s.incomplete_tail > 0) {
+        std::fprintf(stderr,
+                     "warning: log ends with %zu bytes of an incomplete record "
+                     "(recorder killed mid-write?); it was ignored\n",
+                     s.incomplete_tail);
+    }
+}
+
+int replay(const std::string& path) {
+    const std::atomic<bool> done{true};
+    const auto start = std::chrono::steady_clock::now();  // only for the speed report
+    ReadStats s = run_state_machine(path, done);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!s.ok) return 1;
+    std::fprintf(stderr, "replay: %llu records, %.1f MB in %.3f s (%.0f records/s)\n",
+                 (unsigned long long)s.records, double(s.bytes) / 1e6, secs,
+                 secs > 0 ? double(s.records) / secs : 0.0);
+    warn_incomplete_tail(s);
+    return 0;
 }
 
 std::string default_log_path() {
@@ -95,22 +141,42 @@ void subscribe(Connection& c, const std::vector<std::string>& coins) {
     }
 }
 
+void usage(const char* argv0) {
+    std::printf(
+        "usage: %s [--log PATH] [--debug-disconnect-after SECONDS] [COIN ...]\n"
+        "       %s --replay FILE\n",
+        argv0, argv0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string log_path;
+    std::string replay_path;
+    int64_t debug_disconnect_after = 0;  // 0 = off
     std::vector<std::string> coins;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--log" && i + 1 < argc) {
             log_path = argv[++i];
+        } else if (a == "--replay" && i + 1 < argc) {
+            replay_path = argv[++i];
+        } else if (a == "--debug-disconnect-after" && i + 1 < argc) {
+            debug_disconnect_after = std::atoll(argv[++i]) * kSecond;
         } else if (a == "-h" || a == "--help") {
-            std::printf("usage: %s [--log PATH] [COIN ...]\n", argv[0]);
+            usage(argv[0]);
             return 0;
+        } else if (!a.empty() && a[0] == '-') {
+            std::fprintf(stderr, "unknown option %s\n", a.c_str());
+            usage(argv[0]);
+            return 2;
         } else {
             coins.push_back(a);
         }
     }
+
+    if (!replay_path.empty()) return replay(replay_path);
+
     if (coins.empty()) coins.push_back("BTC");
     if (log_path.empty()) log_path = default_log_path();
 
@@ -123,7 +189,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "recording to %s (Ctrl+C to stop)\n", log_path.c_str());
 
     std::atomic<bool> recorder_done{false};
-    std::thread sm_thread(run_state_machine, log_path, std::cref(recorder_done));
+    ReadStats sm_stats;
+    std::thread sm_thread([&] { sm_stats = run_state_machine(log_path, recorder_done); });
 
     std::string coin_list;
     for (const auto& c : coins) coin_list += (coin_list.empty() ? "" : ",") + c;
@@ -134,6 +201,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<Connection> conn;
     int64_t reconnect_at = 0;
     int64_t backoff = kSecond;
+    int64_t first_open_at = 0;  // for --debug-disconnect-after
+    bool debug_disconnect_done = false;
 
     while (!g_stop) {
         // The loop itself may read the clock: it is the non-deterministic edge.
@@ -152,6 +221,7 @@ int main(int argc, char** argv) {
             if (++next_conn_id == 0) next_conn_id = 1;
             conn->on_open = [&](Connection& c) {
                 backoff = kSecond;
+                if (first_open_at == 0) first_open_at = wall_ns();
                 std::fprintf(stderr, "connected (conn %u)\n", unsigned(c.id()));
                 subscribe(c, coins);
             };
@@ -160,6 +230,13 @@ int main(int argc, char** argv) {
         }
 
         if (conn && conn->state() == Connection::State::Open) {
+            if (debug_disconnect_after > 0 && !debug_disconnect_done &&
+                now - first_open_at > debug_disconnect_after) {
+                // Test hook: exercise the reconnect path on demand (once).
+                debug_disconnect_done = true;
+                conn->close("debug: forced disconnect");
+                continue;
+            }
             if (now - conn->last_in_ns() > kStaleTimeout) {
                 conn->close("no incoming data for 60s");
                 continue;
@@ -186,6 +263,7 @@ int main(int argc, char** argv) {
     recorder_done.store(true, std::memory_order_release);  // after the last write
     sm_thread.join();
     SSL_CTX_free(ctx);
+    warn_incomplete_tail(sm_stats);
     std::fprintf(stderr, "stopped, log: %s\n", log_path.c_str());
     return 0;
 }

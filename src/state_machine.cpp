@@ -6,9 +6,75 @@ namespace babo {
 
 StateMachine::StateMachine(std::FILE* out) : out_(out) {}
 
+namespace {
+
+// FNV-1a, 64-bit. Hand-written rather than std::hash, whose results are not
+// guaranteed to match across compilers, platforms or library versions.
+class Fnv1a {
+public:
+    void bytes(std::string_view s) {
+        for (unsigned char c : s) {
+            h_ ^= c;
+            h_ *= 0x100000001b3ull;
+        }
+        u64(s.size());  // length too, so "ab"+"c" != "a"+"bc"
+    }
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; ++i) {  // fixed byte order, independent of the CPU
+            h_ ^= (v >> (8 * i)) & 0xff;
+            h_ *= 0x100000001b3ull;
+        }
+    }
+    uint64_t value() const { return h_; }
+
+private:
+    uint64_t h_ = 0xcbf29ce484222325ull;
+};
+
+}  // namespace
+
 void StateMachine::update(const Record& rec) {
     now_ = rec.t;  // time comes from the event, not the clock
     decoder_.decode(rec, *this);
+
+    if (rec.type == EventType::SessionEnd) {
+        size_t levels = 0;
+        for (const auto& [key, b] : books_) levels += b.bids.size() + b.asks.size();
+        std::fprintf(out_, "%" PRId64 " session_end digest=%016" PRIx64 " books=%zu levels=%zu conns=%zu\n", now_,
+                     digest(), books_.size(), levels, conns_.size());
+    }
+}
+
+uint64_t StateMachine::digest() const {
+    Fnv1a h;
+    h.u64(uint64_t(now_));
+    h.u64(conns_.size());
+    for (const auto& [id, c] : conns_) {
+        h.u64(id);
+        h.u64(uint64_t(c.venue));
+        h.u64(uint64_t(c.status));
+    }
+    h.u64(books_.size());
+    for (const auto& [key, b] : books_) {
+        h.u64(uint64_t(key.first));
+        h.bytes(key.second);
+        h.u64(b.valid);
+        h.u64(uint64_t(b.exch_time_ms));
+        h.u64(uint64_t(b.last_trade_px));
+        h.u64(b.bids.size());
+        for (const auto& [px, l] : b.bids) {
+            h.u64(uint64_t(px));
+            h.u64(uint64_t(l.sz));
+            h.u64(l.orders);
+        }
+        h.u64(b.asks.size());
+        for (const auto& [px, l] : b.asks) {
+            h.u64(uint64_t(px));
+            h.u64(uint64_t(l.sz));
+            h.u64(l.orders);
+        }
+    }
+    return h.value();
 }
 
 void StateMachine::on_conn(const ConnEvent& e) {

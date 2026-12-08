@@ -39,6 +39,13 @@ public:
     // rec.payload is only valid until the next call.
     bool next(Record& rec);
 
+    // Bytes read but not yet returned as a record. Non-zero once the writer
+    // has finished means the file ends in an incomplete record (e.g. the
+    // recorder was killed mid-write).
+    size_t pending_bytes() const { return end_ - begin_; }
+    uint64_t records_read() const { return records_; }
+    uint64_t bytes_read() const { return bytes_; }
+
 private:
     bool read_more();
 
@@ -47,6 +54,8 @@ private:
     size_t begin_ = 0;  // first unconsumed byte
     size_t end_ = 0;    // one past the last byte read
     bool magic_checked_ = false;
+    uint64_t records_ = 0;
+    uint64_t bytes_ = 0;
 };
 
 }  // namespace babo

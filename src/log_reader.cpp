@@ -74,6 +74,8 @@ bool LogReader::next(Record& rec) {
     rec.conn = h.conn;
     rec.payload = std::string_view(buf_.data() + begin_ + kHeaderSize, h.len);
     begin_ += total;
+    ++records_;
+    bytes_ += total;
     return true;
 }
 

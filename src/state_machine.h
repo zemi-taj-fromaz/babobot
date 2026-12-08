@@ -30,6 +30,11 @@ public:
 
     int64_t now() const { return now_; }
 
+    // Fingerprint of the entire state (every level of every book, connection
+    // states, last trades). Printed at session_end, so replay checks compare
+    // the whole state, not just the top-of-book lines.
+    uint64_t digest() const;
+
 private:
     struct Level {
         Qty sz = 0;
