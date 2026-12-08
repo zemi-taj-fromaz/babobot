@@ -1,0 +1,78 @@
+#include "log_reader.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+
+namespace babo {
+
+namespace {
+constexpr size_t kInitialBuffer = 1 << 20;
+constexpr size_t kHeaderSize = sizeof(RecordHeader);
+}  // namespace
+
+LogReader::LogReader(const std::string& path) : buf_(kInitialBuffer) {
+    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd_ < 0) throw std::runtime_error("open " + path + ": " + std::strerror(errno));
+}
+
+LogReader::~LogReader() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+bool LogReader::read_more() {
+    // Compact: move the unconsumed tail (a partial record) to the front.
+    // Source and destination can overlap, so this must be memmove, not memcpy.
+    if (begin_ > 0) {
+        std::memmove(buf_.data(), buf_.data() + begin_, end_ - begin_);
+        end_ -= begin_;
+        begin_ = 0;
+    }
+    if (end_ == buf_.size()) buf_.resize(buf_.size() * 2);  // record bigger than the buffer
+
+    ssize_t n;
+    do {
+        n = ::read(fd_, buf_.data() + end_, buf_.size() - end_);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) throw std::runtime_error(std::string("log read: ") + std::strerror(errno));
+    end_ += size_t(n);
+    return n > 0;
+}
+
+bool LogReader::next(Record& rec) {
+    if (!magic_checked_) {
+        while (end_ - begin_ < sizeof kLogMagic) {
+            if (!read_more()) return false;
+        }
+        if (std::memcmp(buf_.data() + begin_, kLogMagic, sizeof kLogMagic) != 0) {
+            throw std::runtime_error("not a babobot log");
+        }
+        begin_ += sizeof kLogMagic;
+        magic_checked_ = true;
+    }
+
+    while (end_ - begin_ < kHeaderSize) {
+        if (!read_more()) return false;
+    }
+    RecordHeader h;
+    std::memcpy(&h, buf_.data() + begin_, kHeaderSize);  // records aren't aligned
+    if (h.len > kMaxPayload) throw std::runtime_error("corrupt log: record too large");
+
+    const size_t total = kHeaderSize + h.len;
+    while (end_ - begin_ < total) {
+        if (!read_more()) return false;  // writer is mid-record; try again later
+    }
+
+    rec.t = h.t;
+    rec.type = EventType(h.type);
+    rec.op = h.op;
+    rec.conn = h.conn;
+    rec.payload = std::string_view(buf_.data() + begin_ + kHeaderSize, h.len);
+    begin_ += total;
+    return true;
+}
+
+}  // namespace babo

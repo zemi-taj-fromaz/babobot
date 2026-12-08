@@ -29,7 +29,7 @@ public:
         std::string path = "/";
     };
 
-    Connection(uint64_t id, Config cfg, SSL_CTX* ctx, EventLog& log);
+    Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventLog& log);
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -41,13 +41,13 @@ public:
     void on_readable();
     void on_writable();
 
-    // Logs a "ws_out" event, then encrypts and sends the frame.
+    // Logs a ws_out record, then encrypts and sends the frame.
     void send(WsOp op, std::string_view payload);
     void send_text(std::string_view payload) { send(WsOp::Text, payload); }
 
     void close(std::string_view reason);
 
-    uint64_t id() const { return id_; }
+    uint16_t id() const { return id_; }
     int fd() const { return fd_; }
     State state() const { return state_; }
     bool wants_write() const { return state_ == State::Connecting || out_off_ < out_.size(); }
@@ -55,16 +55,16 @@ public:
     int64_t last_out_ns() const { return last_out_ns_; }
 
 private:
-    LogLine event(std::string_view type) const;
+    int64_t log(EventType type, std::string_view payload = {}, WsOp op = WsOp::Continuation);
     void on_tcp_connected();
     void drive_tls_handshake();
     void process_tls();
     void process_plaintext();
-    void handle(WsMessage& m);
+    bool handle(WsOp op, std::string_view payload);
     void queue_ciphertext();
     void flush();
 
-    uint64_t id_;
+    uint16_t id_;
     Config cfg_;  // must stay declared before tls_ (tls_ uses cfg_.host)
     TlsClient tls_;
     WsClient ws_;
@@ -72,8 +72,8 @@ private:
 
     int fd_ = -1;
     State state_ = State::Connecting;
-    std::string plain_;     // decrypted bytes not yet parsed
-    std::string out_;       // ciphertext waiting for the socket
+    std::string plain_;  // decrypted bytes not yet parsed
+    std::string out_;    // ciphertext waiting for the socket
     size_t out_off_ = 0;
     int64_t last_in_ns_ = 0;
     int64_t last_out_ns_ = 0;

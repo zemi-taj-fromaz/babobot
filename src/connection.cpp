@@ -9,7 +9,6 @@
 
 #include <cerrno>
 #include <cstring>
-#include <vector>
 
 namespace babo {
 
@@ -30,21 +29,20 @@ std::string errno_str(const char* what, int err) { return std::string(what) + ":
 
 }  // namespace
 
-Connection::Connection(uint64_t id, Config cfg, SSL_CTX* ctx, EventLog& log)
+Connection::Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventLog& log)
     : id_(id), cfg_(std::move(cfg)), tls_(ctx, cfg_.host), log_(log) {}
 
 Connection::~Connection() {
     if (fd_ >= 0) ::close(fd_);
 }
 
-LogLine Connection::event(std::string_view type) const {
-    LogLine l = babo::event(type);
-    l.field("conn", int64_t(id_));
-    return l;
+int64_t Connection::log(EventType type, std::string_view payload, WsOp op) {
+    return log_.append(type, id_, payload, uint8_t(op));
 }
 
 void Connection::start() {
-    log_.append(event("tcp_connecting").field("host", cfg_.host).field("port", cfg_.port).finish());
+    const std::string port = std::to_string(cfg_.port);
+    log(EventType::TcpConnecting, "host=" + cfg_.host + " port=" + port);
 
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -52,7 +50,6 @@ void Connection::start() {
     addrinfo* res = nullptr;
     // Blocking DNS lookup: only on (re)connect, acceptable for now.
     // TODO(step 7): resolve outside the hot loop.
-    const std::string port = std::to_string(cfg_.port);
     if (int rc = getaddrinfo(cfg_.host.c_str(), port.c_str(), &hints, &res); rc != 0) {
         close(std::string("dns: ") + gai_strerror(rc));
         return;
@@ -78,7 +75,7 @@ void Connection::start() {
     setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
 
-    log_.append(event("tcp_connect").field("addr", addr).finish());
+    log(EventType::TcpConnect, std::string("addr=") + addr);
     int rc = ::connect(fd_, ai->ai_addr, ai->ai_addrlen);
     int err = errno;
     freeaddrinfo(res);
@@ -109,7 +106,7 @@ void Connection::on_writable() {
 }
 
 void Connection::on_tcp_connected() {
-    log_.append(event("tcp_open").finish());
+    log(EventType::TcpOpen);
     state_ = State::TlsHandshake;
     drive_tls_handshake();
 }
@@ -125,16 +122,15 @@ void Connection::drive_tls_handshake() {
     case TlsClient::Hs::Done:
         break;
     }
-    log_.append(event("tls_open").field("version", tls_.version()).field("cipher", tls_.cipher()).finish());
+    log(EventType::TlsOpen, "version=" + tls_.version() + " cipher=" + tls_.cipher());
 
     state_ = State::WsHandshake;
     std::string req = ws_.make_handshake(cfg_.host, cfg_.path);
-    log_.append(event("http_request").field("data", req).finish());  // log before sending
+    last_out_ns_ = log(EventType::HttpRequest, req);  // log before sending
     if (!tls_.write(req)) {
         close("tls write: " + tls_.error_string());
         return;
     }
-    last_out_ns_ = wall_ns();
     queue_ciphertext();
 }
 
@@ -173,8 +169,8 @@ void Connection::process_tls() {
     }
     if (state_ != State::WsHandshake && state_ != State::Open) return;
 
-    bool ok = tls_.read(plain_);
-    process_plaintext();  // log everything decrypted, even if the session ended
+    bool ok = tls_.read(plain_);  // the one unavoidable copy: decryption
+    process_plaintext();          // log everything decrypted, even if the session ended
     if (!ok) {
         close("tls: " + tls_.error_string());
         return;
@@ -189,77 +185,55 @@ void Connection::process_plaintext() {
         case WsClient::Hs::Incomplete:
             return;
         case WsClient::Hs::Failed:
-            if (!head.empty()) log_.append(event("http_response").field("data", head).finish());
+            if (!head.empty()) log(EventType::HttpResponse, head);
             close("websocket handshake: " + err);
             return;
         case WsClient::Hs::Done:
             break;
         }
-        last_in_ns_ = wall_ns();
-        log_.append(event("http_response").field("data", head).finish());
+        last_in_ns_ = log(EventType::HttpResponse, head);
         state_ = State::Open;
-        log_.append(event("ws_open").finish());
+        log(EventType::WsOpen);
         if (on_open) on_open(*this);
         if (state_ != State::Open) return;
     }
     if (state_ != State::Open) return;
 
-    std::vector<WsMessage> msgs;
     std::string err;
-    bool ok = ws_.feed(plain_, msgs, err);
-    for (auto& m : msgs) {
-        handle(m);
-        if (state_ == State::Closed) return;
-    }
-    if (!ok) close("websocket: " + err);
+    bool ok = ws_.feed(
+        plain_, [this](WsOp op, std::string_view payload) { return handle(op, payload); }, err);
+    if (!ok && state_ != State::Closed) close("websocket: " + err);
 }
 
-void Connection::handle(WsMessage& m) {
-    last_in_ns_ = wall_ns();
-    LogLine l = event("ws_in");
-    l.field("op", ws_op_name(m.op));
-    if (m.op == WsOp::Text) {
-        l.field("data", m.payload);
-    } else {
-        l.field("data_b64", base64_encode(m.payload));
-    }
-    int64_t close_code = -1;
-    if (m.op == WsOp::Close && m.payload.size() >= 2) {
-        close_code = (int64_t(uint8_t(m.payload[0])) << 8) | uint8_t(m.payload[1]);
-        l.field("code", close_code);
-    }
-    log_.append(l.finish());  // incoming: logged as soon as it's decoded
+bool Connection::handle(WsOp op, std::string_view payload) {
+    // Incoming: logged as soon as it's decoded, straight from the decode buffer.
+    last_in_ns_ = log(EventType::WsIn, payload, op);
 
-    switch (m.op) {
+    switch (op) {
     case WsOp::Ping:
-        send(WsOp::Pong, m.payload);
+        send(WsOp::Pong, payload);
         break;
-    case WsOp::Close:
+    case WsOp::Close: {
+        int code = payload.size() >= 2 ? (uint8_t(payload[0]) << 8) | uint8_t(payload[1]) : -1;
         // Echo the close code back, then drop the TCP connection.
-        send(WsOp::Close, m.payload.substr(0, 2));
-        close("websocket close from peer, code " + std::to_string(close_code));
+        send(WsOp::Close, payload.substr(0, 2));
+        close("websocket close from peer, code " + std::to_string(code));
         break;
+    }
     default:
         break;
     }
+    return state_ != State::Closed;
 }
 
 void Connection::send(WsOp op, std::string_view payload) {
     if (state_ != State::Open) return;
-    LogLine l = event("ws_out");
-    l.field("op", ws_op_name(op));
-    if (op == WsOp::Text) {
-        l.field("data", payload);
-    } else {
-        l.field("data_b64", base64_encode(payload));
-    }
-    log_.append(l.finish());  // outgoing: logged BEFORE sending
+    last_out_ns_ = log(EventType::WsOut, payload, op);  // outgoing: logged BEFORE sending
 
     if (!tls_.write(WsClient::encode(op, payload))) {
         close("tls write: " + tls_.error_string());
         return;
     }
-    last_out_ns_ = wall_ns();
     queue_ciphertext();
 }
 
@@ -288,7 +262,8 @@ void Connection::flush() {
 void Connection::close(std::string_view reason) {
     if (state_ == State::Closed) return;
     const bool had_socket = fd_ >= 0;
-    log_.append(event(had_socket ? "tcp_close" : "connect_failed").field("reason", reason).finish());
+    log(had_socket ? EventType::TcpClose : EventType::ConnectFailed,
+        "reason=" + std::string(reason));  // logged before closing
     if (had_socket) {
         ::close(fd_);
         fd_ = -1;

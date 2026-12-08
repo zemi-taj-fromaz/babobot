@@ -1,14 +1,31 @@
 #pragma once
 
-// Append-only event log: one JSON object per line (JSONL).
+// Binary append-only event log.
 //
-// Rules (yenwod step 1):
-//   - every event carries the local timestamp "t" (ns since Unix epoch)
-//   - incoming events are appended as soon as they are seen
-//   - outgoing events are appended BEFORE they are sent
-//   - each line goes out in a single write() on an O_APPEND fd, so a reader
-//     tailing the file never sees two events interleaved
+// File layout:
+//   8-byte magic "BABOLOG1"
+//   then records back to back, no padding:
+//     u32 len     payload length in bytes
+//     u8  type    EventType
+//     u8  op      WebSocket opcode for ws_in / ws_out, otherwise 0
+//     u16 conn    connection id (0 = not tied to a connection)
+//     i64 t       local wall-clock timestamp, ns since the Unix epoch
+//     len bytes   payload
+//   Integers are little-endian (native on x86-64 and arm64).
+//
+// Payloads:
+//   ws_in / ws_out, http_request / http_response: the raw bytes, exactly as
+//     received or sent (no escaping, no copying into strings)
+//   everything else: short "key=value" text; a free-text "reason=" is last
+//
+// Rules (yenwod step 1): incoming events are appended as soon as they are
+// seen, outgoing events BEFORE they are sent. Each record goes out in one
+// writev() on an O_APPEND fd, and the length prefix lets a reader tailing the
+// file tell a complete record from one that is still being written.
 
+#include <sys/uio.h>
+
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -19,32 +36,51 @@ namespace babo {
 // machine (step 2+) must take time from events instead.
 int64_t wall_ns();
 
-// Builds one JSON line: {"t":...,"type":"...", <fields>}\n
-class LogLine {
-public:
-    LogLine(int64_t t, std::string_view type);
-
-    LogLine& field(std::string_view key, std::string_view value);  // JSON string
-    LogLine& field(std::string_view key, int64_t value);           // JSON number
-
-    std::string finish();  // closes the object and adds the newline
-
-private:
-    std::string s_;
+enum class EventType : uint8_t {
+    SessionStart = 1,
+    SessionEnd = 2,
+    TcpConnecting = 10,
+    TcpConnect = 11,
+    TcpOpen = 12,
+    TcpClose = 13,
+    ConnectFailed = 14,
+    TlsOpen = 20,
+    HttpRequest = 30,
+    HttpResponse = 31,
+    WsOpen = 40,
+    WsIn = 41,
+    WsOut = 42,
 };
 
-inline LogLine event(std::string_view type) { return LogLine(wall_ns(), type); }
+const char* event_type_name(EventType t);
+
+inline constexpr char kLogMagic[8] = {'B', 'A', 'B', 'O', 'L', 'O', 'G', '1'};
+inline constexpr uint32_t kMaxPayload = 64u * 1024 * 1024;
+
+struct RecordHeader {
+    uint32_t len;
+    uint8_t type;
+    uint8_t op;
+    uint16_t conn;
+    int64_t t;
+};
+static_assert(sizeof(RecordHeader) == 16);
+static_assert(offsetof(RecordHeader, t) == 8);
 
 class EventLog {
 public:
+    // Creates the file (writing the magic) or appends to an existing log.
     explicit EventLog(const std::string& path);
     ~EventLog();
     EventLog(const EventLog&) = delete;
     EventLog& operator=(const EventLog&) = delete;
 
-    void append(const std::string& line);
+    // Appends one record stamped with the current wall-clock time and
+    // returns that timestamp.
+    int64_t append(EventType type, uint16_t conn, std::string_view payload = {}, uint8_t op = 0);
 
 private:
+    void write_all(iovec* iov, int count);
     int fd_ = -1;
 };
 

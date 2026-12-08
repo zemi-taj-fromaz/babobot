@@ -2,7 +2,8 @@
 //
 // One thread, no async: a hand-written poll() loop drives the connection.
 // Every event (TCP open/close, TLS, HTTP upgrade, every WebSocket message in
-// and out) is appended to a JSONL file with a local timestamp.
+// and out) is appended to a binary log with a local timestamp.
+// Read it with: babodump FILE
 //
 // Usage: babobot [--log PATH] [COIN ...]      (default coin: BTC)
 
@@ -37,8 +38,10 @@ void on_signal(int) { g_stop = 1; }
 std::string default_log_path() {
     ::mkdir("logs", 0755);
     std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
     char buf[64];
-    std::strftime(buf, sizeof buf, "logs/hl-%Y%m%d-%H%M%S.jsonl", std::localtime(&now));
+    std::strftime(buf, sizeof buf, "logs/hl-%Y%m%d-%H%M%S.blog", &local);
     return buf;
 }
 
@@ -78,10 +81,10 @@ int main(int argc, char** argv) {
 
     std::string coin_list;
     for (const auto& c : coins) coin_list += (coin_list.empty() ? "" : ",") + c;
-    log.append(event("session_start").field("venue", "hyperliquid").field("coins", coin_list).finish());
+    log.append(EventType::SessionStart, 0, "venue=hyperliquid coins=" + coin_list);
 
     const Connection::Config cfg{"api.hyperliquid.xyz", 443, "/ws"};
-    uint64_t next_conn_id = 1;
+    uint16_t next_conn_id = 1;
     std::unique_ptr<Connection> conn;
     int64_t reconnect_at = 0;
     int64_t backoff = kSecond;
@@ -100,7 +103,7 @@ int main(int argc, char** argv) {
             conn = std::make_unique<Connection>(next_conn_id++, cfg, ctx, log);
             conn->on_open = [&](Connection& c) {
                 backoff = kSecond;
-                std::fprintf(stderr, "connected (conn %llu)\n", (unsigned long long)c.id());
+                std::fprintf(stderr, "connected (conn %u)\n", unsigned(c.id()));
                 subscribe(c, coins);
             };
             conn->start();
@@ -130,7 +133,7 @@ int main(int argc, char** argv) {
     }
 
     if (conn) conn->close("shutdown");
-    log.append(event("session_end").finish());
+    log.append(EventType::SessionEnd, 0);
     SSL_CTX_free(ctx);
     std::fprintf(stderr, "stopped, log: %s\n", log_path.c_str());
     return 0;
