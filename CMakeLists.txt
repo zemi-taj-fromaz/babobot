@@ -56,6 +56,9 @@ add_library(babo_core STATIC
     src/hl_parser.cpp
     src/decoder.cpp
     src/state_machine.cpp
+    src/state_tracker.cpp
+    src/strategies.cpp
+    src/order_manager.cpp
     src/strategy.cpp
     src/action.cpp
     src/reactor.cpp
