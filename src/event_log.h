@@ -2,16 +2,22 @@
 
 // Binary append-only event log.
 //
-// File layout:
-//   8-byte magic "BABOLOG1"
+// File layout (version 2):
+//   8-byte magic "BABOLOG2"
 //   then records back to back, no padding:
 //     u32 len     payload length in bytes
 //     u8  type    EventType
 //     u8  op      WebSocket opcode for ws_in / ws_out, otherwise 0
 //     u16 conn    connection id (0 = not tied to a connection)
 //     i64 t       local wall-clock timestamp, ns since the Unix epoch
+//     i64 kt      kernel receive timestamp (same clock) of the packet that
+//                 completed this event, 0 if unknown (step 8, see connection.cpp)
 //     len bytes   payload
 //   Integers are little-endian (native on x86-64 and arm64).
+//   t - kt = how long the data waited in the kernel before we logged it.
+//
+// Version 1 ("BABOLOG1") had a 16-byte header without kt; LogReader still
+// reads it (kt = 0).
 //
 // Payloads:
 //   ws_in / ws_out, http_request / http_response: the raw bytes, exactly as
@@ -64,7 +70,8 @@ enum class EventType : uint8_t {
 
 const char* event_type_name(EventType t);
 
-inline constexpr char kLogMagic[8] = {'B', 'A', 'B', 'O', 'L', 'O', 'G', '1'};
+inline constexpr char kLogMagic[8] = {'B', 'A', 'B', 'O', 'L', 'O', 'G', '2'};
+inline constexpr char kLogMagicV1[8] = {'B', 'A', 'B', 'O', 'L', 'O', 'G', '1'};
 inline constexpr uint32_t kMaxPayload = 64u * 1024 * 1024;
 
 struct RecordHeader {
@@ -73,9 +80,13 @@ struct RecordHeader {
     uint8_t op;
     uint16_t conn;
     int64_t t;
+    int64_t kt;
 };
-static_assert(sizeof(RecordHeader) == 16);
+static_assert(sizeof(RecordHeader) == 24);
 static_assert(offsetof(RecordHeader, t) == 8);
+static_assert(offsetof(RecordHeader, kt) == 16);
+
+inline constexpr size_t kRecordHeaderSizeV1 = 16;  // same fields without kt
 
 class EventLog {
 public:
@@ -86,8 +97,9 @@ public:
     EventLog& operator=(const EventLog&) = delete;
 
     // Appends one record stamped with the current wall-clock time and
-    // returns that timestamp.
-    int64_t append(EventType type, uint16_t conn, std::string_view payload = {}, uint8_t op = 0);
+    // returns that timestamp. `kt`: kernel receive time of the data that
+    // completed this event (incoming events only), 0 if unknown.
+    int64_t append(EventType type, uint16_t conn, std::string_view payload = {}, uint8_t op = 0, int64_t kt = 0);
 
 private:
     void write_all(iovec* iov, int count);

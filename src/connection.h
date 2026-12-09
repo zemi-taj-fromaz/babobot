@@ -70,6 +70,7 @@ public:
 
 private:
     int64_t log(EventType type, std::string_view payload = {}, WsOp op = WsOp::Continuation);
+    int64_t log_in(EventType type, std::string_view payload = {}, WsOp op = WsOp::Continuation);
     void set_state(State s);
     void try_next_address(std::string last_error);
     void abandon_attempt(const std::string& reason);
@@ -100,6 +101,7 @@ private:
     int64_t state_since_mono_ = 0;
     int64_t last_in_mono_ = 0;
     int64_t last_out_mono_ = 0;
+    int64_t rx_kt_ = 0;  // kernel receive time of the read being processed (0 = none)
 };
 
 }  // namespace babo

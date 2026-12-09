@@ -1,9 +1,11 @@
 // babodump: print a binary event log as text, one record per line.
 //
-// Usage: babodump [-f] FILE
+// Usage: babodump [-f | -s] FILE
 //   -f   keep following the file as it grows (like tail -f)
+//   -s   summary: how long received data waited in the kernel before it was
+//        logged (t - kt, step 8), as percentiles
 //
-// Output: <t_ns> conn=<id> <type> [<ws op>] <payload>
+// Output: <t_ns> conn=<id> <type> [<ws op>] [wait=<t-kt>us] <payload>
 // Payload bytes are printed as-is, except \n \r \t and other control bytes,
 // which are escaped so every record stays on one line (grep-friendly).
 
@@ -12,10 +14,12 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <string>
+#include <vector>
 
 using namespace babo;
 
@@ -42,19 +46,53 @@ void append_escaped(std::string& out, std::string_view payload) {
 
 }  // namespace
 
+int summary(const char* path) {
+    LogReader reader(path);
+    Record rec;
+    std::vector<int64_t> waits;  // ns
+    uint64_t incoming = 0;
+    while (reader.next(rec)) {
+        if (rec.type != EventType::WsIn) continue;
+        ++incoming;
+        if (rec.kt > 0) waits.push_back(rec.t - rec.kt);
+    }
+    std::printf("%llu ws_in records, %zu with a kernel timestamp\n", (unsigned long long)incoming, waits.size());
+    if (waits.empty()) {
+        std::printf("no kernel timestamps (macOS can't timestamp TCP; record on Linux)\n");
+        return 0;
+    }
+    std::sort(waits.begin(), waits.end());
+    auto pct = [&](double p) { return double(waits[size_t(p * double(waits.size() - 1))]) / 1e3; };
+    std::printf("wait in kernel before logged (t - kt), microseconds:\n");
+    std::printf("  min %.1f  p50 %.1f  p90 %.1f  p99 %.1f  max %.1f\n", double(waits.front()) / 1e3, pct(0.5),
+                pct(0.9), pct(0.99), double(waits.back()) / 1e3);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool follow = false;
+    bool stats = false;
     const char* path = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "-f") == 0) {
             follow = true;
+        } else if (std::strcmp(argv[i], "-s") == 0) {
+            stats = true;
         } else {
             path = argv[i];
         }
     }
     if (!path) {
-        std::fprintf(stderr, "usage: %s [-f] FILE\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [-f | -s] FILE\n", argv[0]);
         return 2;
+    }
+    if (stats) {
+        try {
+            return summary(path);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "babodump: %s\n", e.what());
+            return 1;
+        }
     }
 
     try {
@@ -77,6 +115,11 @@ int main(int argc, char** argv) {
             if (rec.type == EventType::WsIn || rec.type == EventType::WsOut) {
                 line += ' ';
                 line += ws_op_name(WsOp(rec.op));
+            }
+            if (rec.kt > 0) {
+                char w[32];
+                std::snprintf(w, sizeof w, " wait=%.1fus", double(rec.t - rec.kt) / 1e3);
+                line += w;
             }
             if (!rec.payload.empty()) {
                 line += ' ';

@@ -28,7 +28,12 @@ refer to the "How to HFT" guide.
 - [x] Network-loop timers on the wall clock: now kernel timers / monotonic clock.
 - [ ] **Test the epoll backend on Linux** (`reactor_epoll.cpp`): written but
       not yet compiled or run. Start Docker Desktop, or use the Tokyo server.
-- [ ] Kernel timestamps on received data (step 8).
+- [x] Kernel timestamps on received data (step 8): `kt` in log format v2,
+      `babodump -s` summarizes `t - kt`. Linux only: macOS gives no receive
+      timestamps for TCP.
+- [ ] **Test kernel timestamps on Linux** (Docker or the server) and look at
+      the first real `t - kt` numbers.
+- [ ] Hardware RX timestamps (NIC support needed; check what the server offers).
 - [ ] TCP keepalive / smaller `SO_RCVBUF` tuning, measured once on the server.
 
 ## Orders

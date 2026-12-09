@@ -72,7 +72,7 @@ EventLog::EventLog(const std::string& path) {
             std::memcmp(magic, kLogMagic, sizeof magic) != 0) {
             ::close(fd_);
             fd_ = -1;
-            throw std::runtime_error(path + " exists and is not a babobot log");
+            throw std::runtime_error(path + " exists and is not a babobot log of the current version");
         }
     }
 }
@@ -81,9 +81,9 @@ EventLog::~EventLog() {
     if (fd_ >= 0) ::close(fd_);
 }
 
-int64_t EventLog::append(EventType type, uint16_t conn, std::string_view payload, uint8_t op) {
+int64_t EventLog::append(EventType type, uint16_t conn, std::string_view payload, uint8_t op, int64_t kt) {
     if (payload.size() > kMaxPayload) throw std::runtime_error("event payload too large");
-    RecordHeader h{uint32_t(payload.size()), uint8_t(type), op, conn, wall_ns()};
+    RecordHeader h{uint32_t(payload.size()), uint8_t(type), op, conn, wall_ns(), kt};
     // Header and payload leave in a single system call; the kernel copies the
     // payload straight from the caller's buffer into the file.
     iovec iov[2] = {

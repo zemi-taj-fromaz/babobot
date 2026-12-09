@@ -20,6 +20,7 @@ inline constexpr size_t kPayloadPadding = 64;
 
 struct Record {
     int64_t t;
+    int64_t kt;  // kernel receive timestamp, 0 if unknown (and always 0 in version 1 logs)
     EventType type;
     uint8_t op;
     uint16_t conn;
@@ -54,6 +55,7 @@ private:
     size_t begin_ = 0;  // first unconsumed byte
     size_t end_ = 0;    // one past the last byte read
     bool magic_checked_ = false;
+    size_t header_size_ = sizeof(RecordHeader);  // smaller for version 1 logs
     uint64_t records_ = 0;
     uint64_t bytes_ = 0;
 };

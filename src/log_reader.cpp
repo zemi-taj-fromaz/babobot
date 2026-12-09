@@ -11,7 +11,6 @@ namespace babo {
 
 namespace {
 constexpr size_t kInitialBuffer = 1 << 20;
-constexpr size_t kHeaderSize = sizeof(RecordHeader);
 }  // namespace
 
 LogReader::LogReader(const std::string& path) : buf_(kInitialBuffer) {
@@ -49,30 +48,35 @@ bool LogReader::next(Record& rec) {
         while (end_ - begin_ < sizeof kLogMagic) {
             if (!read_more()) return false;
         }
-        if (std::memcmp(buf_.data() + begin_, kLogMagic, sizeof kLogMagic) != 0) {
+        if (std::memcmp(buf_.data() + begin_, kLogMagic, sizeof kLogMagic) == 0) {
+            header_size_ = sizeof(RecordHeader);
+        } else if (std::memcmp(buf_.data() + begin_, kLogMagicV1, sizeof kLogMagicV1) == 0) {
+            header_size_ = kRecordHeaderSizeV1;
+        } else {
             throw std::runtime_error("not a babobot log");
         }
         begin_ += sizeof kLogMagic;
         magic_checked_ = true;
     }
 
-    while (end_ - begin_ < kHeaderSize) {
+    while (end_ - begin_ < header_size_) {
         if (!read_more()) return false;
     }
-    RecordHeader h;
-    std::memcpy(&h, buf_.data() + begin_, kHeaderSize);  // records aren't aligned
+    RecordHeader h{};  // version 1 headers leave kt = 0
+    std::memcpy(&h, buf_.data() + begin_, header_size_);  // records aren't aligned
     if (h.len > kMaxPayload) throw std::runtime_error("corrupt log: record too large");
 
-    const size_t total = kHeaderSize + h.len;
+    const size_t total = header_size_ + h.len;
     while (end_ - begin_ < total) {
         if (!read_more()) return false;  // writer is mid-record; try again later
     }
 
     rec.t = h.t;
+    rec.kt = h.kt;
     rec.type = EventType(h.type);
     rec.op = h.op;
     rec.conn = h.conn;
-    rec.payload = std::string_view(buf_.data() + begin_ + kHeaderSize, h.len);
+    rec.payload = std::string_view(buf_.data() + begin_ + header_size_, h.len);
     begin_ += total;
     ++records_;
     bytes_ += total;

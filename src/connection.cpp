@@ -1,5 +1,7 @@
 #include "connection.h"
 
+#include "rx_timestamp.h"
+
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -38,6 +40,11 @@ int64_t Connection::log(EventType type, std::string_view payload, WsOp op) {
     return log_.append(type, id_, payload, uint8_t(op));
 }
 
+// Incoming events carry the kernel receive time of the read that completed them.
+int64_t Connection::log_in(EventType type, std::string_view payload, WsOp op) {
+    return log_.append(type, id_, payload, uint8_t(op), rx_kt_);
+}
+
 void Connection::begin() {
     log(EventType::TcpConnecting,
         "venue=" + cfg_.venue + " host=" + cfg_.host + " port=" + std::to_string(cfg_.port));
@@ -70,6 +77,7 @@ void Connection::try_next_address(std::string last_error) {
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        const bool rx_ts = enable_rx_timestamps(fd);
 #ifdef SO_NOSIGPIPE
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
@@ -77,7 +85,7 @@ void Connection::try_next_address(std::string last_error) {
         current_addr_ = a.text;
         if (on_socket_opened) on_socket_opened(fd_);
 
-        log(EventType::TcpConnect, "addr=" + a.text);
+        log(EventType::TcpConnect, "addr=" + a.text + (rx_ts ? " rx_ts=kernel" : " rx_ts=none"));
         set_state(State::Connecting);
         int rc = ::connect(fd_, reinterpret_cast<const sockaddr*>(&a.sa), a.len);
         if (rc == 0) {
@@ -149,7 +157,7 @@ void Connection::drive_tls_handshake() {
     case TlsClient::Hs::Done:
         break;
     }
-    log(EventType::TlsOpen, "version=" + tls_.version() + " cipher=" + tls_.cipher());
+    log_in(EventType::TlsOpen, "version=" + tls_.version() + " cipher=" + tls_.cipher());
 
     set_state(State::WsHandshake);
     std::string req = ws_.make_handshake(cfg_.host, cfg_.path);
@@ -170,16 +178,27 @@ void Connection::on_readable() {
     }
     if (fd_ < 0) return;
 
+    // Each read is decrypted and parsed right away, before the next read.
+    // Every event that completes while processing a read was therefore
+    // completed by the bytes of THAT read, and gets its kernel timestamp
+    // (step 8). On Linux that is the arrival time of the last packet in the
+    // read: exact when the read ends with the event's last packet, otherwise
+    // an upper bound. (TLS records hide which ciphertext bytes produced which
+    // plaintext, so this is as precise as it gets without smaller reads.)
     char buf[kReadChunk];
     for (int i = 0; i < kMaxReadsPerWake; ++i) {
-        ssize_t n = ::recv(fd_, buf, sizeof buf, 0);
+        int64_t kt = 0;
+        ssize_t n = recv_with_timestamp(fd_, buf, sizeof buf, kt);
         if (n > 0) {
+            rx_kt_ = kt;
             tls_.feed(buf, size_t(n));
+            process_tls();
+            rx_kt_ = 0;
+            if (state_ == State::Closed) return;
             if (size_t(n) < sizeof buf) break;  // socket drained
             continue;
         }
         if (n == 0) {
-            process_tls();  // log whatever arrived before the FIN
             close("peer closed connection");
             return;
         }
@@ -188,7 +207,6 @@ void Connection::on_readable() {
         close(errno_str("recv", errno));
         return;
     }
-    process_tls();
 }
 
 void Connection::process_tls() {
@@ -214,13 +232,13 @@ void Connection::process_plaintext() {
         case WsClient::Hs::Incomplete:
             return;
         case WsClient::Hs::Failed:
-            if (!head.empty()) log(EventType::HttpResponse, head);
+            if (!head.empty()) log_in(EventType::HttpResponse, head);
             close("websocket handshake: " + err);
             return;
         case WsClient::Hs::Done:
             break;
         }
-        log(EventType::HttpResponse, head);
+        log_in(EventType::HttpResponse, head);
         last_in_mono_ = mono_ns();
         set_state(State::Open);
         log(EventType::WsOpen);
@@ -237,7 +255,7 @@ void Connection::process_plaintext() {
 
 bool Connection::handle(WsOp op, std::string_view payload) {
     // Incoming: logged as soon as it's decoded, straight from the decode buffer.
-    log(EventType::WsIn, payload, op);
+    log_in(EventType::WsIn, payload, op);
     last_in_mono_ = mono_ns();
 
     switch (op) {
