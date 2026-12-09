@@ -22,10 +22,20 @@ refer to the "How to HFT" guide.
 
 ## Networking
 
-- [ ] DNS lookup blocks the loop on (re)connect (step 7).
-- [ ] Only the first DNS address is tried; fall back to the others.
-- [ ] Replace `poll()` with a kqueue/epoll reactor, 1-second timer event (step 7).
+- [x] DNS lookup blocks the loop on (re)connect: now on a resolver thread (step 7).
+- [x] Only the first DNS address is tried: now all, then the last good ones as fallback.
+- [x] Replace `poll()` with a kqueue/epoll reactor, 1-second timer event (step 7).
+- [x] Network-loop timers on the wall clock: now kernel timers / monotonic clock.
+- [ ] **Test the epoll backend on Linux** (`reactor_epoll.cpp`): written but
+      not yet compiled or run. Start Docker Desktop, or use the Tokyo server.
 - [ ] Kernel timestamps on received data (step 8).
+- [ ] TCP keepalive / smaller `SO_RCVBUF` tuning, measured once on the server.
+
+## Orders
+
+- [ ] Real price/size rules: tick size (5 significant figures, max decimals),
+      size decimals and minimum order value per coin from Hyperliquid's `meta`
+      (step 5). `dry-once` uses 5 significant figures and 4 size decimals.
 
 ## Log
 

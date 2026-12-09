@@ -20,6 +20,12 @@ int64_t wall_ns() {
     return int64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
 }
 
+int64_t mono_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
 const char* event_type_name(EventType t) {
     switch (t) {
     case EventType::SessionStart: return "session_start";
@@ -29,12 +35,16 @@ const char* event_type_name(EventType t) {
     case EventType::TcpOpen: return "tcp_open";
     case EventType::TcpClose: return "tcp_close";
     case EventType::ConnectFailed: return "connect_failed";
+    case EventType::TcpAttemptFailed: return "tcp_attempt_failed";
+    case EventType::DnsResolved: return "dns_resolved";
     case EventType::TlsOpen: return "tls_open";
     case EventType::HttpRequest: return "http_request";
     case EventType::HttpResponse: return "http_response";
     case EventType::WsOpen: return "ws_open";
     case EventType::WsIn: return "ws_in";
     case EventType::WsOut: return "ws_out";
+    case EventType::ActionOut: return "action_out";
+    case EventType::Timer: return "timer";
     }
     return "unknown";
 }

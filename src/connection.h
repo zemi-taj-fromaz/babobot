@@ -1,14 +1,17 @@
 #pragma once
 
 // One secure WebSocket connection: non-blocking TCP + sans-io TLS + sans-io
-// WebSocket. The event loop (main.cpp) tells it when the socket is readable
-// or writable; it logs every meaningful event to the EventLog.
+// WebSocket. It never waits and never resolves DNS itself; the owner (Feed)
+// hands it addresses and tells it when its socket is readable or writable.
+// It logs every meaningful event to the EventLog.
 //
 // State flow:
-//   Connecting -> TlsHandshake -> WsHandshake -> Open -> Closed
-// Any error goes straight to Closed (logged with a reason).
+//   (begin) Resolving -> (connect) Connecting -> TlsHandshake -> WsHandshake -> Open -> Closed
+// A failed TCP connect moves on to the next address (tcp_attempt_failed);
+// when none are left, or on any other error, it goes to Closed with a reason.
 
 #include "event_log.h"
+#include "resolver.h"
 #include "tls.h"
 #include "ws.h"
 
@@ -16,12 +19,13 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace babo {
 
 class Connection {
 public:
-    enum class State { Connecting, TlsHandshake, WsHandshake, Open, Closed };
+    enum class State { Resolving, Connecting, TlsHandshake, WsHandshake, Open, Closed };
 
     struct Config {
         std::string venue;  // logged on tcp_connecting so the decoder knows which parser to use
@@ -35,10 +39,16 @@ public:
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
-    // Called once the WebSocket is open (e.g. to send subscriptions).
-    std::function<void(Connection&)> on_open;
+    // Hooks for the owner.
+    std::function<void(Connection&)> on_open;    // WebSocket open (e.g. send subscriptions)
+    std::function<void(int fd)> on_socket_opened;   // register with the reactor
+    std::function<void(int fd)> on_socket_closing;  // unregister, BEFORE the fd is closed
 
-    void start();
+    void begin();                                                // logs tcp_connecting
+    void connect(std::vector<Address> addrs, std::string_view source);  // after DNS
+    void resolve_failed(std::string_view reason);
+    void connect_timed_out();  // the current TCP attempt took too long: try the next address
+
     void on_readable();
     void on_writable();
 
@@ -52,11 +62,18 @@ public:
     int fd() const { return fd_; }
     State state() const { return state_; }
     bool wants_write() const { return state_ == State::Connecting || out_off_ < out_.size(); }
-    int64_t last_in_ns() const { return last_in_ns_; }
-    int64_t last_out_ns() const { return last_out_ns_; }
+
+    // Monotonic times (mono_ns) for timeouts: never jump with the wall clock.
+    int64_t state_since_mono() const { return state_since_mono_; }
+    int64_t last_in_mono() const { return last_in_mono_; }
+    int64_t last_out_mono() const { return last_out_mono_; }
 
 private:
     int64_t log(EventType type, std::string_view payload = {}, WsOp op = WsOp::Continuation);
+    void set_state(State s);
+    void try_next_address(std::string last_error);
+    void abandon_attempt(const std::string& reason);
+    void release_socket();
     void on_tcp_connected();
     void drive_tls_handshake();
     void process_tls();
@@ -71,13 +88,18 @@ private:
     WsClient ws_;
     EventLog& log_;
 
+    std::vector<Address> addrs_;
+    size_t next_addr_ = 0;
+    std::string current_addr_;
+
     int fd_ = -1;
-    State state_ = State::Connecting;
+    State state_ = State::Resolving;
     std::string plain_;  // decrypted bytes not yet parsed
     std::string out_;    // ciphertext waiting for the socket
     size_t out_off_ = 0;
-    int64_t last_in_ns_ = 0;
-    int64_t last_out_ns_ = 0;
+    int64_t state_since_mono_ = 0;
+    int64_t last_in_mono_ = 0;
+    int64_t last_out_mono_ = 0;
 };
 
 }  // namespace babo

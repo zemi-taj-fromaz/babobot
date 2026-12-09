@@ -24,7 +24,25 @@ FetchContent_Declare(simdjson
 )
 FetchContent_MakeAvailable(simdjson)
 
+# rigtorp/SPSCQueue: header-only single-producer single-consumer queue, used
+# to pass actions from the state machine thread to the networking thread.
+FetchContent_Declare(spscqueue
+    URL https://github.com/rigtorp/SPSCQueue/archive/refs/tags/v1.1.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR no-cmake  # header only: download, but don't build its own CMake project (tests etc.)
+)
+FetchContent_MakeAvailable(spscqueue)
+add_library(spscqueue INTERFACE)
+target_include_directories(spscqueue SYSTEM INTERFACE ${spscqueue_SOURCE_DIR}/include)
+
 set(BABO_WARNINGS -Wall -Wextra -Wpedantic)
+
+# Reactor backend: kqueue on macOS/BSD, epoll on Linux.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(BABO_REACTOR_BACKEND src/reactor_epoll.cpp)
+else()
+    set(BABO_REACTOR_BACKEND src/reactor_kqueue.cpp)
+endif()
 
 # Shared code: logging, TLS, WebSocket, connections, parsing, state machine.
 add_library(babo_core STATIC
@@ -37,9 +55,14 @@ add_library(babo_core STATIC
     src/hl_parser.cpp
     src/decoder.cpp
     src/state_machine.cpp
+    src/action.cpp
+    src/reactor.cpp
+    src/resolver.cpp
+    src/feed.cpp
+    ${BABO_REACTOR_BACKEND}
 )
 target_include_directories(babo_core PUBLIC src)
-target_link_libraries(babo_core PUBLIC OpenSSL::SSL OpenSSL::Crypto PRIVATE simdjson::simdjson ZLIB::ZLIB)
+target_link_libraries(babo_core PUBLIC OpenSSL::SSL OpenSSL::Crypto spscqueue PRIVATE simdjson::simdjson ZLIB::ZLIB)
 target_compile_options(babo_core PRIVATE ${BABO_WARNINGS})
 
 # Recorder + state machine: connects to Hyperliquid, logs everything, prints mid prices.

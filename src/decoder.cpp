@@ -1,27 +1,9 @@
 #include "decoder.h"
 
+#include "kv.h"
 #include "ws.h"
 
 namespace babo {
-
-namespace {
-
-// Value of `key` in a "key=value key=value" payload ("" if absent).
-std::string_view kv(std::string_view payload, std::string_view key) {
-    size_t pos = 0;
-    while (pos < payload.size()) {
-        size_t end = payload.find(' ', pos);
-        if (end == std::string_view::npos) end = payload.size();
-        std::string_view token = payload.substr(pos, end - pos);
-        if (token.size() > key.size() && token.substr(0, key.size()) == key && token[key.size()] == '=') {
-            return token.substr(key.size() + 1);
-        }
-        pos = end + 1;
-    }
-    return {};
-}
-
-}  // namespace
 
 const char* venue_name(Venue v) {
     switch (v) {
@@ -59,7 +41,7 @@ void Decoder::decode(const Record& rec, EventSink& sink) {
 
     switch (rec.type) {
     case EventType::TcpConnecting:
-        conn_venue_[rec.conn] = venue_from_name(kv(rec.payload, "venue"));
+        conn_venue_[rec.conn] = venue_from_name(kv_value(rec.payload, "venue"));
         conn_event(ConnStatus::Connecting);
         break;
     case EventType::TcpOpen:

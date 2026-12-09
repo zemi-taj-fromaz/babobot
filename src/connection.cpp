@@ -1,7 +1,6 @@
 #include "connection.h"
 
 #include <fcntl.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -22,7 +21,8 @@ constexpr int kSendFlags = 0;  // macOS: SO_NOSIGPIPE is set on the socket inste
 
 constexpr size_t kReadChunk = 64 * 1024;
 // Fairness: bounded work per wake-up, so one busy connection can't starve
-// the rest of the loop. Leftover data is picked up on the next poll().
+// the rest of the loop. The reactor is level-triggered, so leftover data is
+// reported again on the next pass.
 constexpr int kMaxReadsPerWake = 8;
 
 std::string errno_str(const char* what, int err) { return std::string(what) + ": " + std::strerror(err); }
@@ -32,61 +32,86 @@ std::string errno_str(const char* what, int err) { return std::string(what) + ":
 Connection::Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventLog& log)
     : id_(id), cfg_(std::move(cfg)), tls_(ctx, cfg_.host), log_(log) {}
 
-Connection::~Connection() {
-    if (fd_ >= 0) ::close(fd_);
-}
+Connection::~Connection() { release_socket(); }
 
 int64_t Connection::log(EventType type, std::string_view payload, WsOp op) {
     return log_.append(type, id_, payload, uint8_t(op));
 }
 
-void Connection::start() {
-    const std::string port = std::to_string(cfg_.port);
-    log(EventType::TcpConnecting, "venue=" + cfg_.venue + " host=" + cfg_.host + " port=" + port);
+void Connection::begin() {
+    log(EventType::TcpConnecting,
+        "venue=" + cfg_.venue + " host=" + cfg_.host + " port=" + std::to_string(cfg_.port));
+    set_state(State::Resolving);
+}
 
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    // Blocking DNS lookup: only on (re)connect, acceptable for now.
-    // TODO(step 7): resolve outside the hot loop.
-    if (int rc = getaddrinfo(cfg_.host.c_str(), port.c_str(), &hints, &res); rc != 0) {
-        close(std::string("dns: ") + gai_strerror(rc));
-        return;
-    }
+void Connection::resolve_failed(std::string_view reason) { close("dns: " + std::string(reason)); }
 
-    // TODO: on failure, fall back to the next address in `res`.
-    addrinfo* ai = res;
-    char addr[NI_MAXHOST] = "?";
-    getnameinfo(ai->ai_addr, ai->ai_addrlen, addr, sizeof addr, nullptr, 0, NI_NUMERICHOST);
+void Connection::connect(std::vector<Address> addrs, std::string_view source) {
+    if (state_ != State::Resolving) return;
+    addrs_ = std::move(addrs);
+    next_addr_ = 0;
+    std::string list;
+    for (const auto& a : addrs_) list += (list.empty() ? "" : ",") + a.text;
+    log(EventType::DnsResolved, "source=" + std::string(source) + " addrs=" + list);
+    try_next_address("no addresses");
+}
 
-    fd_ = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd_ < 0) {
-        int err = errno;
-        freeaddrinfo(res);
-        close(errno_str("socket", err));
-        return;
-    }
-    fcntl(fd_, F_SETFL, fcntl(fd_, F_GETFL) | O_NONBLOCK);
-    fcntl(fd_, F_SETFD, FD_CLOEXEC);
-    int one = 1;
-    setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+// Tries the remaining addresses in order until a connect() is under way.
+void Connection::try_next_address(std::string last_error) {
+    while (next_addr_ < addrs_.size()) {
+        const Address& a = addrs_[next_addr_++];
+        int fd = ::socket(a.sa.ss_family, SOCK_STREAM, 0);
+        if (fd < 0) {
+            last_error = errno_str("socket", errno);
+            log(EventType::TcpAttemptFailed, "addr=" + a.text + " reason=" + last_error);
+            continue;
+        }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 #ifdef SO_NOSIGPIPE
-    setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+        fd_ = fd;
+        current_addr_ = a.text;
+        if (on_socket_opened) on_socket_opened(fd_);
 
-    log(EventType::TcpConnect, std::string("addr=") + addr);
-    int rc = ::connect(fd_, ai->ai_addr, ai->ai_addrlen);
-    int err = errno;
-    freeaddrinfo(res);
-
-    if (rc == 0) {
-        on_tcp_connected();
-    } else if (err == EINPROGRESS) {
-        state_ = State::Connecting;  // completes when the socket becomes writable
-    } else {
-        close(errno_str("connect", err));
+        log(EventType::TcpConnect, "addr=" + a.text);
+        set_state(State::Connecting);
+        int rc = ::connect(fd_, reinterpret_cast<const sockaddr*>(&a.sa), a.len);
+        if (rc == 0) {
+            on_tcp_connected();
+            return;
+        }
+        if (errno == EINPROGRESS) return;  // completes when the socket becomes writable
+        last_error = errno_str("connect", errno);
+        abandon_attempt(last_error);
     }
+    close(last_error);  // no socket left: logged as connect_failed
+}
+
+void Connection::abandon_attempt(const std::string& reason) {
+    log(EventType::TcpAttemptFailed, "addr=" + current_addr_ + " reason=" + reason);
+    release_socket();
+}
+
+void Connection::connect_timed_out() {
+    if (state_ != State::Connecting) return;
+    abandon_attempt("connect timeout");
+    try_next_address("connect timeout");
+}
+
+void Connection::release_socket() {
+    if (fd_ < 0) return;
+    if (on_socket_closing) on_socket_closing(fd_);  // unregister before the number can be reused
+    ::close(fd_);
+    fd_ = -1;
+}
+
+void Connection::set_state(State s) {
+    state_ = s;
+    state_since_mono_ = mono_ns();
 }
 
 void Connection::on_writable() {
@@ -96,7 +121,9 @@ void Connection::on_writable() {
         socklen_t len = sizeof err;
         getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len);
         if (err != 0) {
-            close(errno_str("connect", err));
+            std::string reason = errno_str("connect", err);
+            abandon_attempt(reason);
+            try_next_address(reason);
             return;
         }
         on_tcp_connected();
@@ -107,7 +134,7 @@ void Connection::on_writable() {
 
 void Connection::on_tcp_connected() {
     log(EventType::TcpOpen);
-    state_ = State::TlsHandshake;
+    set_state(State::TlsHandshake);
     drive_tls_handshake();
 }
 
@@ -124,9 +151,10 @@ void Connection::drive_tls_handshake() {
     }
     log(EventType::TlsOpen, "version=" + tls_.version() + " cipher=" + tls_.cipher());
 
-    state_ = State::WsHandshake;
+    set_state(State::WsHandshake);
     std::string req = ws_.make_handshake(cfg_.host, cfg_.path);
-    last_out_ns_ = log(EventType::HttpRequest, req);  // log before sending
+    log(EventType::HttpRequest, req);  // log before sending
+    last_out_mono_ = mono_ns();
     if (!tls_.write(req)) {
         close("tls write: " + tls_.error_string());
         return;
@@ -140,6 +168,7 @@ void Connection::on_readable() {
         on_writable();
         return;
     }
+    if (fd_ < 0) return;
 
     char buf[kReadChunk];
     for (int i = 0; i < kMaxReadsPerWake; ++i) {
@@ -191,8 +220,9 @@ void Connection::process_plaintext() {
         case WsClient::Hs::Done:
             break;
         }
-        last_in_ns_ = log(EventType::HttpResponse, head);
-        state_ = State::Open;
+        log(EventType::HttpResponse, head);
+        last_in_mono_ = mono_ns();
+        set_state(State::Open);
         log(EventType::WsOpen);
         if (on_open) on_open(*this);
         if (state_ != State::Open) return;
@@ -207,7 +237,8 @@ void Connection::process_plaintext() {
 
 bool Connection::handle(WsOp op, std::string_view payload) {
     // Incoming: logged as soon as it's decoded, straight from the decode buffer.
-    last_in_ns_ = log(EventType::WsIn, payload, op);
+    log(EventType::WsIn, payload, op);
+    last_in_mono_ = mono_ns();
 
     switch (op) {
     case WsOp::Ping:
@@ -228,7 +259,8 @@ bool Connection::handle(WsOp op, std::string_view payload) {
 
 void Connection::send(WsOp op, std::string_view payload) {
     if (state_ != State::Open) return;
-    last_out_ns_ = log(EventType::WsOut, payload, op);  // outgoing: logged BEFORE sending
+    log(EventType::WsOut, payload, op);  // outgoing: logged BEFORE sending
+    last_out_mono_ = mono_ns();
 
     if (!tls_.write(WsClient::encode(op, payload))) {
         close("tls write: " + tls_.error_string());
@@ -264,11 +296,8 @@ void Connection::close(std::string_view reason) {
     const bool had_socket = fd_ >= 0;
     log(had_socket ? EventType::TcpClose : EventType::ConnectFailed,
         "reason=" + std::string(reason));  // logged before closing
-    if (had_socket) {
-        ::close(fd_);
-        fd_ = -1;
-    }
-    state_ = State::Closed;
+    release_socket();
+    set_state(State::Closed);
 }
 
 }  // namespace babo

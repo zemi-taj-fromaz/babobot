@@ -1,34 +1,47 @@
-// babobot - steps 1 to 3.
+// babobot - steps 1 to 4 and 7.
 //
 // Live mode (default):
-//   Thread 1 (main): networking + logging. One thread, no async: a
-//     hand-written poll() loop drives the connection, and every event (TCP
-//     open/close, TLS, HTTP upgrade, every WebSocket message in and out) is
-//     appended to a binary log with a local timestamp.
+//   Thread 1 (main): networking + logging on a reactor (kqueue on macOS,
+//     epoll on Linux). One thread, no async, never blocks: sockets, timers,
+//     DNS answers and the action queue are all events. Every event (TCP
+//     open/close, TLS, HTTP upgrade, every WebSocket message in and out, a
+//     1-second timer tick) is appended to a binary log with a local timestamp.
 //   Thread 2: follows the log file as it grows and feeds every record to the
-//     state machine, which prints the timestamp and mid price.
-//   The two threads share nothing but the file (and a "recorder finished" flag).
+//     state machine, which prints the timestamp and mid price and may decide
+//     actions (place / cancel).
+//   Actions go thread 2 -> thread 1 through a lock-free SPSC queue. Thread 1
+//   stays the only writer of the file: it logs each action as an action_out
+//   record BEFORE sending it, and the state machine reads that record back.
+//   Thread 3 (resolver) only runs getaddrinfo() and hands answers back.
 //
 // Replay mode (--replay FILE): only thread 2's code, on a finished recording,
 //   with no network. Its stdout must be byte-for-byte identical to the live
 //   run's stdout (scripts/check_replay.sh checks this).
 //
 // Usage:
-//   babobot [--log PATH] [--debug-disconnect-after SECONDS] [COIN ...]
+//   babobot [--log PATH] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]
+//           [--debug-disconnect-after SECONDS] [COIN ...]
+//   --spin     busy-spin both threads (never sleep): lowest latency, one full
+//              core each. Meant for a server with pinned, isolated cores.
+//   --pin-*    pin the networking / state machine thread to a CPU (Linux only)
 //   babobot --replay FILE
 // State machine output goes to stdout; status messages go to stderr.
 // Read a log as text with: babodump FILE
 
-#include "connection.h"
+#include "action.h"
+#include "action_channel.h"
 #include "event_log.h"
+#include "feed.h"
 #include "log_reader.h"
+#include "reactor.h"
+#include "resolver.h"
 #include "state_machine.h"
+#include "thread_util.h"
 #include "tls.h"
 
-#include <poll.h>
+#include <pthread.h>
 #include <sys/stat.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -46,10 +59,6 @@ using namespace babo;
 namespace {
 
 constexpr int64_t kSecond = 1'000'000'000;
-constexpr int64_t kPingInterval = 30 * kSecond;  // HL drops connections idle for 60s
-constexpr int64_t kStaleTimeout = 60 * kSecond;  // no incoming data -> reconnect
-constexpr int64_t kMaxBackoff = 30 * kSecond;
-constexpr int kPollTimeoutMs = 100;
 
 // Reader wait strategy at the end of the file: spin briefly (lowest latency
 // while data is flowing), then sleep a little so a quiet feed costs no CPU.
@@ -69,25 +78,32 @@ struct ReadStats {
 
 // Thread 2 (and the whole of replay mode): read the log and feed the state
 // machine. Stops once the writer has finished AND every record it wrote has
-// been processed. In replay, `writer_done` is true from the start.
-ReadStats run_state_machine(const std::string& path, const std::atomic<bool>& writer_done) {
+// been processed. In replay, `writer_done` is true from the start and
+// `actions` is null: decisions are made (and printed) but never sent.
+ReadStats run_state_machine(const std::string& path, const std::atomic<bool>& writer_done,
+                            ActionChannel* actions, bool spin) {
     ReadStats stats;
     try {
         LogReader reader(path);
         StateMachine sm(stdout);
         Record rec;
+        auto feed = [&] {
+            for (const Action& a : sm.update(rec)) {
+                if (actions) actions->push(a);
+            }
+        };
         int idle = 0;
         for (;;) {
             if (reader.next(rec)) {
-                sm.update(rec);
+                feed();
                 idle = 0;
                 continue;
             }
             if (writer_done.load(std::memory_order_acquire)) {
-                while (reader.next(rec)) sm.update(rec);  // drain the tail
+                while (reader.next(rec)) feed();  // drain the tail
                 break;
             }
-            if (++idle > kSpinsBeforeSleep) std::this_thread::sleep_for(kIdleSleep);
+            if (!spin && ++idle > kSpinsBeforeSleep) std::this_thread::sleep_for(kIdleSleep);
         }
         std::fflush(stdout);
         stats.records = reader.records_read();
@@ -113,7 +129,7 @@ void warn_incomplete_tail(const ReadStats& s) {
 int replay(const std::string& path) {
     const std::atomic<bool> done{true};
     const auto start = std::chrono::steady_clock::now();  // only for the speed report
-    ReadStats s = run_state_machine(path, done);
+    ReadStats s = run_state_machine(path, done, nullptr, false);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (!s.ok) return 1;
     std::fprintf(stderr, "replay: %llu records, %.1f MB in %.3f s (%.0f records/s)\n",
@@ -143,17 +159,52 @@ void subscribe(Connection& c, const std::vector<std::string>& coins) {
 
 void usage(const char* argv0) {
     std::printf(
-        "usage: %s [--log PATH] [--debug-disconnect-after SECONDS] [COIN ...]\n"
+        "usage: %s [--log PATH] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]\n"
+        "          [--debug-disconnect-after SECONDS] [COIN ...]\n"
         "       %s --replay FILE\n",
         argv0, argv0);
 }
+
+// Ctrl+C / SIGTERM set g_stop. No SA_RESTART, so a blocking kevent/epoll_wait
+// returns EINTR at once and the loop sees the flag.
+void install_signal_handlers() {
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);
+}
+
+// Helper threads must not receive SIGINT/SIGTERM (the networking thread could
+// then sleep through it): block them while creating threads, which inherit
+// the mask, then unblock them on the main thread again.
+class BlockStopSignals {
+public:
+    BlockStopSignals() {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGINT);
+        sigaddset(&set, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &set, &old_);
+    }
+    ~BlockStopSignals() { pthread_sigmask(SIG_SETMASK, &old_, nullptr); }
+
+private:
+    sigset_t old_;
+};
 
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string log_path;
     std::string replay_path;
+    std::string policy = "none";
     int64_t debug_disconnect_after = 0;  // 0 = off
+    bool spin = false;
+    int pin_net = -1;  // -1 = don't pin
+    int pin_sm = -1;
     std::vector<std::string> coins;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -161,6 +212,18 @@ int main(int argc, char** argv) {
             log_path = argv[++i];
         } else if (a == "--replay" && i + 1 < argc) {
             replay_path = argv[++i];
+        } else if (a == "--policy" && i + 1 < argc) {
+            policy = argv[++i];
+            if (policy != "none" && policy != "dry-once") {
+                std::fprintf(stderr, "unknown policy %s\n", policy.c_str());
+                return 2;
+            }
+        } else if (a == "--spin") {
+            spin = true;
+        } else if (a == "--pin-net" && i + 1 < argc) {
+            pin_net = std::atoi(argv[++i]);
+        } else if (a == "--pin-sm" && i + 1 < argc) {
+            pin_sm = std::atoi(argv[++i]);
         } else if (a == "--debug-disconnect-after" && i + 1 < argc) {
             debug_disconnect_after = std::atoll(argv[++i]) * kSecond;
         } else if (a == "-h" || a == "--help") {
@@ -179,89 +242,74 @@ int main(int argc, char** argv) {
 
     if (coins.empty()) coins.push_back("BTC");
     if (log_path.empty()) log_path = default_log_path();
-
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
-    std::signal(SIGPIPE, SIG_IGN);
+    install_signal_handlers();
 
     SSL_CTX* ctx = TlsClient::make_ctx();
     EventLog log(log_path);  // creates the file (and its magic) before thread 2 opens it
     std::fprintf(stderr, "recording to %s (Ctrl+C to stop)\n", log_path.c_str());
 
-    std::atomic<bool> recorder_done{false};
-    ReadStats sm_stats;
-    std::thread sm_thread([&] { sm_stats = run_state_machine(log_path, recorder_done); });
-
+    // Session settings go into the log, so the state machine (live and in
+    // replay) reads them from there instead of from the command line.
     std::string coin_list;
     for (const auto& c : coins) coin_list += (coin_list.empty() ? "" : ",") + c;
-    log.append(EventType::SessionStart, 0, "venue=hyperliquid coins=" + coin_list);
+    log.append(EventType::SessionStart, 0, "venue=hyperliquid coins=" + coin_list + " policy=" + policy);
 
-    const Connection::Config cfg{"hyperliquid", "api.hyperliquid.xyz", 443, "/ws"};
-    uint16_t next_conn_id = 1;
-    std::unique_ptr<Connection> conn;
-    int64_t reconnect_at = 0;
-    int64_t backoff = kSecond;
-    int64_t first_open_at = 0;  // for --debug-disconnect-after
-    bool debug_disconnect_done = false;
-
-    while (!g_stop) {
-        // The loop itself may read the clock: it is the non-deterministic edge.
-        const int64_t now = wall_ns();
-
-        if (conn && conn->state() == Connection::State::Closed) {
-            conn.reset();
-            reconnect_at = now + backoff;
-            std::fprintf(stderr, "disconnected, reconnecting in %llds\n", (long long)(backoff / kSecond));
-            backoff = std::min(backoff * 2, kMaxBackoff);
+    auto pin = [](const char* what, int cpu) {
+        if (cpu < 0) return;
+        std::string err = pin_current_thread(cpu);
+        if (err.empty()) {
+            std::fprintf(stderr, "%s thread pinned to cpu %d\n", what, cpu);
+        } else {
+            std::fprintf(stderr, "warning: can't pin %s thread to cpu %d: %s\n", what, cpu, err.c_str());
         }
-        if (!conn && now >= reconnect_at) {
-            // Every (re)connect gets a fresh id, so records of an old connection
-            // can never be mistaken for the new one. 0 means "no connection".
-            conn = std::make_unique<Connection>(next_conn_id, cfg, ctx, log);
-            if (++next_conn_id == 0) next_conn_id = 1;
-            conn->on_open = [&](Connection& c) {
-                backoff = kSecond;
-                if (first_open_at == 0) first_open_at = wall_ns();
-                std::fprintf(stderr, "connected (conn %u)\n", unsigned(c.id()));
-                subscribe(c, coins);
-            };
-            conn->start();
-            continue;  // start() may have failed immediately; re-check state
-        }
+    };
+    pin("networking", pin_net);
+    if (spin) std::fprintf(stderr, "busy-spin on: networking and state machine threads each use a full core\n");
 
-        if (conn && conn->state() == Connection::State::Open) {
-            if (debug_disconnect_after > 0 && !debug_disconnect_done &&
-                now - first_open_at > debug_disconnect_after) {
-                // Test hook: exercise the reconnect path on demand (once).
-                debug_disconnect_done = true;
-                conn->close("debug: forced disconnect");
-                continue;
-            }
-            if (now - conn->last_in_ns() > kStaleTimeout) {
-                conn->close("no incoming data for 60s");
-                continue;
-            }
-            if (now - conn->last_out_ns() > kPingInterval) {
-                conn->send_text(R"({"method":"ping"})");
-            }
-        }
-
-        pollfd pfd{-1, 0, 0};
-        if (conn) {
-            pfd.fd = conn->fd();
-            pfd.events = short(POLLIN | (conn->wants_write() ? POLLOUT : 0));
-        }
-        int n = ::poll(&pfd, 1, kPollTimeoutMs);
-        if (n <= 0 || !conn) continue;  // timeout, EINTR (Ctrl+C) or nothing to do
-
-        if (pfd.revents & POLLOUT) conn->on_writable();
-        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) conn->on_readable();
+    Reactor reactor;
+    ActionChannel actions(spin ? std::function<void()>{} : [&reactor] { reactor.wakeup(); });
+    std::atomic<bool> recorder_done{false};
+    ReadStats sm_stats;
+    std::unique_ptr<Resolver> resolver;
+    std::thread sm_thread;
+    {
+        BlockStopSignals block;  // helper threads inherit the blocked mask
+        resolver = std::make_unique<Resolver>(reactor);
+        sm_thread = std::thread([&] {
+            pin("state machine", pin_sm);
+            sm_stats = run_state_machine(log_path, recorder_done, &actions, spin);
+        });
     }
 
-    if (conn) conn->close("shutdown");
+    // Action queue: drained after every pass. A new action wakes the reactor
+    // (unless spinning), so it is logged and sent within microseconds.
+    reactor.on_each_pass([&] {
+        while (Action* a = actions.front()) {
+            log.append(EventType::ActionOut, 0, format_action(*a));  // logged BEFORE sending
+            // TODO(step 5): sign the order and send it to the exchange.
+            actions.pop();
+        }
+    });
+
+    // 1-second tick, logged so the state machine can act when the market is
+    // quiet (timeouts, stale orders) without ever reading the clock itself.
+    reactor.add_timer(kSecond, /*repeat=*/true, [&log] { log.append(EventType::Timer, 0); });
+
+    ConnIds conn_ids;
+    Feed hyperliquid(reactor, *resolver, log, ctx, conn_ids,
+                     Feed::Options{{"hyperliquid", "api.hyperliquid.xyz", 443, "/ws"},
+                                   [&coins](Connection& c) { subscribe(c, coins); },
+                                   debug_disconnect_after});
+    hyperliquid.start();
+
+    // The whole networking loop.
+    while (!g_stop) reactor.run_once(spin ? 0 : -1);
+
+    hyperliquid.shutdown("shutdown");
     log.append(EventType::SessionEnd, 0);
     recorder_done.store(true, std::memory_order_release);  // after the last write
     sm_thread.join();
+    resolver.reset();  // joins the resolver thread
     SSL_CTX_free(ctx);
     warn_incomplete_tail(sm_stats);
     std::fprintf(stderr, "stopped, log: %s\n", log_path.c_str());

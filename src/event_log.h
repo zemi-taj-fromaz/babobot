@@ -16,6 +16,7 @@
 // Payloads:
 //   ws_in / ws_out, http_request / http_response: the raw bytes, exactly as
 //     received or sent (no escaping, no copying into strings)
+//   action_out: format_action() text (action.h)
 //   everything else: short "key=value" text; a free-text "reason=" is last
 //
 // Rules (yenwod step 1): incoming events are appended as soon as they are
@@ -32,9 +33,14 @@
 
 namespace babo {
 
-// Wall-clock time in ns. Only the networking edge may call this; the state
-// machine (step 2+) must take time from events instead.
+// Wall-clock time in ns. Used for log timestamps. Only the networking edge
+// may call this; the state machine must take time from events instead.
 int64_t wall_ns();
+
+// Monotonic time in ns: never jumps (NTP corrections, laptop sleep), so it is
+// what timeouts and intervals must be measured with. Not related to the
+// calendar; only differences are meaningful.
+int64_t mono_ns();
 
 enum class EventType : uint8_t {
     SessionStart = 1,
@@ -44,12 +50,16 @@ enum class EventType : uint8_t {
     TcpOpen = 12,
     TcpClose = 13,
     ConnectFailed = 14,
+    TcpAttemptFailed = 15,  // one address failed; the connection tries the next one
+    DnsResolved = 16,
     TlsOpen = 20,
     HttpRequest = 30,
     HttpResponse = 31,
     WsOpen = 40,
     WsIn = 41,
     WsOut = 42,
+    ActionOut = 50,  // an action taken from the state machine, logged BEFORE it is sent
+    Timer = 60,      // 1-second tick, so the state machine can act when nothing else happens
 };
 
 const char* event_type_name(EventType t);

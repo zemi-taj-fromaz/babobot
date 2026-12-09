@@ -1,38 +1,85 @@
 #pragma once
 
-// The state machine (yenwod step 2): tracks the order books and connection
-// states, and changes ONLY through update(record).
+// The state machine (yenwod steps 2-4): tracks the order books, connection
+// states and our own orders, changes ONLY through update(record), and
+// returns the actions it decides to take.
 //
 // Determinism rules (needed for replay, step 3):
 //   - "now" is the timestamp of the record being processed, never the clock
 //   - no randomness, no unordered containers (iteration order must be fixed)
 //   - prices are exact integers (fixed_point.h), never double
-//   - output depends only on the sequence of records
+//   - output and decisions depend only on the sequence of records
+//   - configuration (policy) comes from the session_start record, so replay
+//     automatically runs with the settings the live session used
+//
+// Our own actions: a decision is remembered at once as "Requested" (in memory
+// only). The networking thread logs it later as an action_out record; when
+// the state machine reads that record it becomes "Sent". Without the
+// Requested state, the records processed in between would trigger the same
+// decision again (duplicate orders), and how many records that is depends on
+// thread timing.
 
+#include "action.h"
 #include "decoder.h"
 #include "events.h"
 #include "log_reader.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace babo {
+
+enum class Policy : uint8_t {
+    None,     // only track state, never act
+    DryOnce,  // step 4 plumbing test: place one far-away order, then cancel it (nothing is sent yet)
+};
+const char* policy_name(Policy p);
+Policy policy_from_name(std::string_view name);
+
+enum class OrderStatus : uint8_t {
+    Requested,        // decided, not yet seen in the log
+    Sent,             // our action_out record is in the log
+    Live,             // exchange acknowledged, resting in the book (step 5)
+    CancelRequested,  // cancel decided, not yet seen in the log
+    CancelSent,       // cancel action_out is in the log
+    Filled,           // (step 5)
+    Cancelled,        // (step 5)
+    Rejected,         // (step 5)
+};
+const char* order_status_name(OrderStatus s);
+
+struct Order {
+    Cloid cloid;
+    Venue venue = Venue::Unknown;
+    std::string coin;
+    Side side = Side::Buy;
+    Px px = 0;
+    Qty sz = 0;
+    Qty filled = 0;
+    OrderStatus status = OrderStatus::Requested;
+    int64_t t_decided = 0;
+    int64_t t_sent = 0;
+};
 
 class StateMachine : private EventSink {
 public:
     explicit StateMachine(std::FILE* out);
 
-    void update(const Record& rec);
+    // Processes one record and returns the actions decided on it (often none).
+    // The returned vector is valid until the next call.
+    const std::vector<Action>& update(const Record& rec);
 
     int64_t now() const { return now_; }
+    const std::vector<Order>& orders() const { return orders_; }
 
-    // Fingerprint of the entire state (every level of every book, connection
-    // states, last trades). Printed at session_end, so replay checks compare
-    // the whole state, not just the top-of-book lines.
+    // Fingerprint of the entire state (books, connections, orders). Printed
+    // at session_end, so replay checks compare the whole state.
     uint64_t digest() const;
 
 private:
@@ -53,12 +100,24 @@ private:
     };
     using BookKey = std::pair<Venue, std::string>;
 
+    // Market data (EventSink)
     void on_conn(const ConnEvent& e) override;
     void on_book(const BookSnapshot& e) override;
     void on_book_delta(const BookDelta& e) override;
     void on_book_invalid(const BookInvalid& e) override;
     void on_trade(const Trade& e) override;
     void on_decode_error(const DecodeError& e) override;
+
+    // Our own records
+    void on_session_start(std::string_view payload);
+    void on_action_logged(std::string_view payload);
+
+    // Decisions
+    void decide();
+    void decide_dry_once();
+    void place(Venue venue, std::string_view coin, Side side, Px px, Qty sz);
+    void cancel(Order& o);
+    Order* find_order(const Cloid& cloid);
 
     void print_top(std::string_view coin, const Book& b);
 
@@ -67,6 +126,17 @@ private:
     int64_t now_ = 0;
     std::map<uint16_t, ConnInfo> conns_;
     std::map<BookKey, Book> books_;
+
+    // Our orders, in the order they were decided. Small, iterated often:
+    // a vector is deterministic and cache-friendly; lookup is a linear scan.
+    std::vector<Order> orders_;
+    std::deque<Action> unconfirmed_;  // decided, waiting for their action_out record (FIFO)
+    std::vector<Action> decided_;     // returned by update()
+
+    Policy policy_ = Policy::None;
+    uint64_t session_id_ = 0;  // cloid high half: t of the session_start record
+    uint64_t next_cloid_ = 1;
+    bool dry_placed_ = false;
 };
 
 }  // namespace babo
