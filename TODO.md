@@ -36,6 +36,16 @@ refer to the "How to HFT" guide.
 - [ ] Hardware RX timestamps (NIC support needed; check what the server offers).
 - [ ] TCP keepalive / smaller `SO_RCVBUF` tuning, measured once on the server.
 
+## Strategy (step 10, paper mode)
+
+- [ ] Paper fills ignore queue position (optimistic) and fees: fine for
+      checking the logic, not for judging profitability (step 14 simulator).
+- [ ] Churn: 287 places / 218 cancels in 2 min at `--requote-bps 1` on BTC.
+      Tune hysteresis; count cancel/replace per fill (step 13).
+- [ ] Fair price = plain mid for now; try microprice / other venue (10b, 12).
+- [ ] Polymarket price rules (0.01 tick, prices 0.01-0.99) when that venue is
+      added: `price_rules()` already falls back to a 0.01 tick.
+
 ## Orders
 
 - [ ] Real price/size rules: tick size (5 significant figures, max decimals),

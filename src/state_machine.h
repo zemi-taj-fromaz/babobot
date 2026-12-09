@@ -23,6 +23,7 @@
 #include "decoder.h"
 #include "events.h"
 #include "record.h"
+#include "strategy.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,7 @@ namespace babo {
 enum class Policy : uint8_t {
     None,     // only track state, never act
     DryOnce,  // step 4 plumbing test: place one far-away order, then cancel it (nothing is sent yet)
+    PaperMm,  // step 10 market making, paper mode: nothing is sent; acks and fills are simulated
 };
 const char* policy_name(Policy p);
 Policy policy_from_name(std::string_view name);
@@ -45,11 +47,11 @@ Policy policy_from_name(std::string_view name);
 enum class OrderStatus : uint8_t {
     Requested,        // decided, not yet seen in the log
     Sent,             // our action_out record is in the log
-    Live,             // exchange acknowledged, resting in the book (step 5)
+    Live,             // resting in the book (paper: once its action_out is in the log)
     CancelRequested,  // cancel decided, not yet seen in the log
     CancelSent,       // cancel action_out is in the log
-    Filled,           // (step 5)
-    Cancelled,        // (step 5)
+    Filled,           // fully filled
+    Cancelled,        // cancel confirmed (paper: once its action_out is in the log)
     Rejected,         // (step 5)
 };
 const char* order_status_name(OrderStatus s);
@@ -65,6 +67,7 @@ struct Order {
     OrderStatus status = OrderStatus::Requested;
     int64_t t_decided = 0;
     int64_t t_sent = 0;
+    int64_t t_live = 0;  // paper fills only count trades the exchange made after this
 };
 
 class StateMachine : private EventSink {
@@ -115,6 +118,11 @@ private:
     // Decisions
     void decide();
     void decide_dry_once();
+    void decide_paper_mm();
+    void manage_side(Side side, const Quote& want, const Book& book);
+    Order* active_order(Side side);
+    void paper_fill(const Trade& t);
+    std::string pnl_text() const;
     void place(Venue venue, std::string_view coin, Side side, Px px, Qty sz);
     void cancel(Order& o);
     Order* find_order(const Cloid& cloid);
@@ -137,6 +145,15 @@ private:
     uint64_t session_id_ = 0;  // cloid high half: t of the session_start record
     uint64_t next_cloid_ = 1;
     bool dry_placed_ = false;
+
+    // Market making (step 10), from session_start
+    Venue mm_venue_ = Venue::Unknown;
+    std::string mm_coin_;
+    MmParams mm_;
+    // Position and cash in the market-made coin, from (paper) fills.
+    Qty inventory_ = 0;
+    int64_t cash_ = 0;  // quote currency, fixed point: + when we sell, - when we buy
+    uint64_t fills_ = 0;
 };
 
 }  // namespace babo

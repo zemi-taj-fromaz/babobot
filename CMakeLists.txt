@@ -56,6 +56,7 @@ add_library(babo_core STATIC
     src/hl_parser.cpp
     src/decoder.cpp
     src/state_machine.cpp
+    src/strategy.cpp
     src/action.cpp
     src/reactor.cpp
     src/resolver.cpp
@@ -80,3 +81,8 @@ target_compile_options(babodump PRIVATE ${BABO_WARNINGS})
 add_executable(queue_test tests/queue_test.cpp)
 target_link_libraries(queue_test PRIVATE babo_core)
 target_compile_options(queue_test PRIVATE ${BABO_WARNINGS})
+
+# Step 10 strategy formulas against the worked example in the notes.
+add_executable(strategy_test tests/strategy_test.cpp)
+target_link_libraries(strategy_test PRIVATE babo_core)
+target_compile_options(strategy_test PRIVATE ${BABO_WARNINGS})

@@ -3,6 +3,7 @@
 #include "kv.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 
 namespace babo {
@@ -58,12 +59,14 @@ const char* policy_name(Policy p) {
     switch (p) {
     case Policy::None: return "none";
     case Policy::DryOnce: return "dry-once";
+    case Policy::PaperMm: return "paper-mm";
     }
     return "unknown";
 }
 
 Policy policy_from_name(std::string_view name) {
     if (name == "dry-once") return Policy::DryOnce;
+    if (name == "paper-mm") return Policy::PaperMm;
     return Policy::None;
 }
 
@@ -97,6 +100,10 @@ const std::vector<Action>& StateMachine::update(const Record& rec) {
     case EventType::SessionEnd: {
         size_t levels = 0;
         for (const auto& [key, b] : books_) levels += b.bids.size() + b.asks.size();
+        if (policy_ == Policy::PaperMm) {
+            std::fprintf(out_, "%" PRId64 " mm_summary fills=%" PRIu64 " inv=%s %s\n", now_, fills_,
+                         format_fixed(inventory_).c_str(), pnl_text().c_str());
+        }
         std::fprintf(out_,
                      "%" PRId64 " session_end digest=%016" PRIx64 " books=%zu levels=%zu conns=%zu orders=%zu "
                      "unconfirmed=%zu\n",
@@ -118,6 +125,29 @@ void StateMachine::on_session_start(std::string_view payload) {
     policy_ = policy_from_name(kv_value(payload, "policy"));
     session_id_ = uint64_t(now_);
     std::fprintf(out_, "%" PRId64 " session_start policy=%s\n", now_, policy_name(policy_));
+
+    if (policy_ == Policy::PaperMm) {
+        auto int_field = [&](std::string_view key, int64_t fallback) {
+            int64_t v = fallback;
+            std::string_view s = kv_value(payload, key);
+            std::from_chars(s.data(), s.data() + s.size(), v);
+            return v;
+        };
+        auto qty_field = [&](std::string_view key) {
+            Qty q = 0;
+            parse_fixed(kv_value(payload, key), q);
+            return q;
+        };
+        mm_venue_ = venue_from_name(kv_value(payload, "venue"));
+        mm_coin_ = std::string(kv_value(payload, "mm_coin"));
+        mm_.spread_bps = int_field("spread_bps", mm_.spread_bps);
+        mm_.requote_bps = int_field("requote_bps", mm_.requote_bps);
+        mm_.max_inventory = qty_field("max_inv");
+        mm_.size = qty_field("size");
+        std::fprintf(out_, "%" PRId64 " mm coin=%s spread_bps=%" PRId64 " max_inv=%s size=%s requote_bps=%" PRId64 "\n",
+                     now_, mm_coin_.c_str(), mm_.spread_bps, format_fixed(mm_.max_inventory).c_str(),
+                     format_fixed(mm_.size).c_str(), mm_.requote_bps);
+    }
 }
 
 void StateMachine::on_action_logged(std::string_view payload) {
@@ -139,15 +169,22 @@ void StateMachine::on_action_logged(std::string_view payload) {
 
     Order* o = find_order(logged.cloid);
     if (!o) return;  // can't happen: every decision creates or updates an order
+    const bool paper = policy_ == Policy::PaperMm;
     if (logged.type == ActionType::Place) {
-        o->status = OrderStatus::Sent;
         o->t_sent = now_;
+        // Paper mode: nothing goes to an exchange, so "logged" stands in for
+        // "acknowledged": the order rests from now on.
+        o->status = paper ? OrderStatus::Live : OrderStatus::Sent;
+        if (paper) o->t_live = now_;
     } else {
-        o->status = OrderStatus::CancelSent;
+        o->status = paper ? OrderStatus::Cancelled : OrderStatus::CancelSent;
     }
     std::fprintf(out_, "%" PRId64 " %s cloid=%s %s (decision->log %.3f ms)\n", now_,
                  logged.type == ActionType::Place ? "place_logged" : "cancel_logged", format_cloid(o->cloid).c_str(),
                  order_status_name(o->status), double(now_ - logged.decided_t) / 1e6);
+    if (o->status == OrderStatus::Cancelled) {
+        orders_.erase(orders_.begin() + (o - orders_.data()));  // done with it
+    }
 }
 
 // ---- decisions ----------------------------------------------------------------
@@ -158,6 +195,9 @@ void StateMachine::decide() {
         break;
     case Policy::DryOnce:
         decide_dry_once();
+        break;
+    case Policy::PaperMm:
+        decide_paper_mm();
         break;
     }
 }
@@ -180,6 +220,117 @@ void StateMachine::decide_dry_once() {
     for (Order& o : orders_) {
         if (o.status == OrderStatus::Sent) cancel(o);
     }
+}
+
+// ---- step 10: market making, paper mode ----------------------------------------
+//
+// Strategy (strategy.cpp) says which quotes we want; this order manager turns
+// that into actions, one order per side at most:
+//   no order on that side          -> place the wanted quote (if any)
+//   an action in flight            -> wait (never stack a second order)
+//   resting, still about right     -> leave it (cancel/replace loses queue position)
+//   resting, wrong / not wanted    -> cancel; the replacement comes once the
+//                                     cancel is confirmed
+
+Order* StateMachine::active_order(Side side) {
+    for (Order& o : orders_) {
+        if (o.side == side && o.venue == mm_venue_ && o.coin == mm_coin_ && o.status != OrderStatus::Filled &&
+            o.status != OrderStatus::Cancelled && o.status != OrderStatus::Rejected) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+void StateMachine::decide_paper_mm() {
+    Quotes want;  // nothing, unless the book can be trusted
+    const Book empty;
+    const Book* book = &empty;
+    auto it = books_.find(BookKey{mm_venue_, mm_coin_});
+    if (it != books_.end()) book = &it->second;
+    if (book->valid && !book->bids.empty() && !book->asks.empty()) {
+        want = compute_quotes(book->bids.begin()->first, book->asks.begin()->first, inventory_, mm_,
+                              price_rules(mm_venue_));
+    }
+    manage_side(Side::Buy, want.bid, *book);
+    manage_side(Side::Sell, want.ask, *book);
+}
+
+void StateMachine::manage_side(Side side, const Quote& want, const Book& book) {
+    Order* o = active_order(side);
+    if (!o) {
+        if (want.active) place(mm_venue_, mm_coin_, side, want.px, want.sz);
+        return;
+    }
+    if (o->status != OrderStatus::Live) return;  // an action for it is in flight: wait
+
+    bool stale = !want.active;
+    if (!stale) {
+        const Px mid = book.bids.begin()->first / 2 + book.asks.begin()->first / 2;
+        const Px moved = o->px > want.px ? o->px - want.px : want.px - o->px;
+        // Requote only for a real move; every cancel/replace sends us to the back of the queue.
+        stale = __int128(moved) * 10'000 > __int128(mm_.requote_bps) * mid;
+        // Never rest more size than the inventory limit allows.
+        if (o->sz - o->filled > want.sz) stale = true;
+    }
+    if (stale) cancel(*o);
+}
+
+// Paper fills: a public trade at or through the price of one of our resting
+// orders is assumed to have filled it, up to the trade's size.
+// OPTIMISTIC: it ignores everyone queued ahead of us at that price, so this
+// checks the logic (skew, limits, order handling), not profitability (that
+// needs the simulator, step 14). Only trades the exchange executed after our
+// order went live count; that also skips the history sent on subscribe.
+void StateMachine::paper_fill(const Trade& t) {
+    if (t.venue != mm_venue_ || t.coin != mm_coin_) return;
+    Qty left = t.sz;
+    for (size_t i = 0; i < orders_.size() && left > 0;) {
+        Order& o = orders_[i];
+        const bool resting = o.status == OrderStatus::Live || o.status == OrderStatus::CancelRequested;
+        const bool crosses = (o.side == Side::Buy && t.aggressor == Side::Sell && t.px <= o.px) ||
+                             (o.side == Side::Sell && t.aggressor == Side::Buy && t.px >= o.px);
+        if (!resting || !crosses || o.coin != mm_coin_ || t.exch_time_ms * 1'000'000 <= o.t_live) {
+            ++i;
+            continue;
+        }
+
+        const Qty q = std::min(o.sz - o.filled, left);
+        left -= q;
+        o.filled += q;
+        ++fills_;
+        const int64_t notional = int64_t(__int128(o.px) * q / kScale);  // we trade at our own price (maker)
+        if (o.side == Side::Buy) {
+            inventory_ += q;
+            cash_ -= notional;
+        } else {
+            inventory_ -= q;
+            cash_ += notional;
+        }
+        std::fprintf(out_, "%" PRId64 " paper_fill %s %s %s @ %s (trade %s) inv=%s %s\n", now_,
+                     o.side == Side::Buy ? "buy" : "sell", mm_coin_.c_str(), format_fixed(q).c_str(),
+                     format_fixed(o.px).c_str(), format_fixed(t.px).c_str(), format_fixed(inventory_).c_str(),
+                     pnl_text().c_str());
+
+        if (o.filled == o.sz) {
+            // A cancel may still be in flight for it; its action_out will find
+            // no order, which is fine.
+            orders_.erase(orders_.begin() + std::ptrdiff_t(i));
+        } else {
+            ++i;
+        }
+    }
+}
+
+// Cash plus inventory marked at the mid (no fees).
+std::string StateMachine::pnl_text() const {
+    int64_t mark = cash_;
+    auto it = books_.find(BookKey{mm_venue_, mm_coin_});
+    if (it != books_.end() && !it->second.bids.empty() && !it->second.asks.empty()) {
+        const Px mid = it->second.bids.begin()->first / 2 + it->second.asks.begin()->first / 2;
+        mark += int64_t(__int128(inventory_) * mid / kScale);
+    }
+    return "cash=" + format_fixed(cash_) + " pnl@mid=" + format_fixed(mark);
 }
 
 void StateMachine::place(Venue venue, std::string_view coin, Side side, Px px, Qty sz) {
@@ -312,6 +463,7 @@ void StateMachine::print_top(std::string_view coin, const Book& b) {
 
 void StateMachine::on_trade(const Trade& e) {
     books_[BookKey{e.venue, std::string(e.coin)}].last_trade_px = e.px;
+    if (policy_ == Policy::PaperMm) paper_fill(e);
 }
 
 void StateMachine::on_decode_error(const DecodeError& e) {
@@ -367,6 +519,10 @@ uint64_t StateMachine::digest() const {
         h.u64(uint64_t(o.t_sent));
     }
     h.u64(unconfirmed_.size());
+    h.bytes(mm_coin_);
+    h.u64(uint64_t(inventory_));
+    h.u64(uint64_t(cash_));
+    h.u64(fills_);
     return h.value();
 }
 

@@ -19,11 +19,17 @@
 //   run's stdout (scripts/check_replay.sh checks this).
 //
 // Usage:
-//   babobot [--log DIR] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]
+//   babobot [--log DIR] [--policy none|dry-once|paper-mm] [--spin] [--pin-net CPU] [--pin-sm CPU]
+//           [--mm-coin COIN] [--spread-bps N] [--max-inv QTY] [--size QTY] [--requote-bps N]
 //           [--debug-disconnect-after SECONDS] [COIN ...]
 //   --spin     busy-spin both threads (never sleep): lowest latency, one full
 //              core each. Meant for a server with pinned, isolated cores.
 //   --pin-*    pin the networking / state machine thread to a CPU (Linux only)
+//   paper-mm   step 10 market making without an exchange account: quotes are
+//              decided and logged but not sent; acks and fills are simulated
+//              from the public trades (optimistic: ignores queue position).
+//              --mm-coin (default: first COIN), --spread-bps (2), --max-inv
+//              (0.01), --size (0.002), --requote-bps (1)
 //   babobot --replay DIR      (or a legacy .blog file)
 // State machine output goes to stdout; status messages go to stderr.
 // Read a recording as text with: babodump DIR
@@ -31,6 +37,7 @@
 #include "action.h"
 #include "action_queue.h"
 #include "event_queue.h"
+#include "fixed_point.h"
 #include "feed.h"
 #include "reactor.h"
 #include "resolver.h"
@@ -142,7 +149,8 @@ void subscribe(Connection& c, const std::vector<std::string>& coins) {
 
 void usage(const char* argv0) {
     std::printf(
-        "usage: %s [--log DIR] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]\n"
+        "usage: %s [--log DIR] [--policy none|dry-once|paper-mm] [--spin] [--pin-net CPU] [--pin-sm CPU]\n"
+        "          [--mm-coin COIN] [--spread-bps N] [--max-inv QTY] [--size QTY] [--requote-bps N]\n"
         "          [--debug-disconnect-after SECONDS] [COIN ...]\n"
         "       %s --replay DIR\n",
         argv0, argv0);
@@ -184,6 +192,8 @@ int main(int argc, char** argv) {
     std::string log_path;
     std::string replay_path;
     std::string policy = "none";
+    std::string mm_coin;
+    std::string spread_bps = "2", requote_bps = "1", max_inv = "0.01", mm_size = "0.002";
     int64_t debug_disconnect_after = 0;  // 0 = off
     bool spin = false;
     int pin_net = -1;  // -1 = don't pin
@@ -197,10 +207,20 @@ int main(int argc, char** argv) {
             replay_path = argv[++i];
         } else if (a == "--policy" && i + 1 < argc) {
             policy = argv[++i];
-            if (policy != "none" && policy != "dry-once") {
+            if (policy != "none" && policy != "dry-once" && policy != "paper-mm") {
                 std::fprintf(stderr, "unknown policy %s\n", policy.c_str());
                 return 2;
             }
+        } else if (a == "--mm-coin" && i + 1 < argc) {
+            mm_coin = argv[++i];
+        } else if (a == "--spread-bps" && i + 1 < argc) {
+            spread_bps = argv[++i];
+        } else if (a == "--requote-bps" && i + 1 < argc) {
+            requote_bps = argv[++i];
+        } else if (a == "--max-inv" && i + 1 < argc) {
+            max_inv = argv[++i];
+        } else if (a == "--size" && i + 1 < argc) {
+            mm_size = argv[++i];
         } else if (a == "--spin") {
             spin = true;
         } else if (a == "--pin-net" && i + 1 < argc) {
@@ -224,6 +244,15 @@ int main(int argc, char** argv) {
     if (!replay_path.empty()) return replay(replay_path);
 
     if (coins.empty()) coins.push_back("BTC");
+    if (mm_coin.empty()) mm_coin = coins.front();
+    {
+        int64_t check;
+        if (!parse_fixed(max_inv, check) || check <= 0 || !parse_fixed(mm_size, check) || check <= 0 ||
+            std::atoll(spread_bps.c_str()) < 0 || std::atoll(requote_bps.c_str()) < 0) {
+            std::fprintf(stderr, "bad market making parameters\n");
+            return 2;
+        }
+    }
     if (log_path.empty()) log_path = default_log_path();
     install_signal_handlers();
 
@@ -235,7 +264,12 @@ int main(int argc, char** argv) {
     // replay) reads them from there instead of from the command line.
     std::string coin_list;
     for (const auto& c : coins) coin_list += (coin_list.empty() ? "" : ",") + c;
-    log.append(EventType::SessionStart, 0, "venue=hyperliquid coins=" + coin_list + " policy=" + policy);
+    std::string session = "venue=hyperliquid coins=" + coin_list + " policy=" + policy;
+    if (policy == "paper-mm") {
+        session += " mm_coin=" + mm_coin + " spread_bps=" + spread_bps + " max_inv=" + max_inv + " size=" + mm_size +
+                   " requote_bps=" + requote_bps;
+    }
+    log.append(EventType::SessionStart, 0, session);
 
     auto pin = [](const char* what, int cpu) {
         if (cpu < 0) return;
