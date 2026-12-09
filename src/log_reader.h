@@ -1,10 +1,13 @@
 #pragma once
 
-// Reads a binary event log (format in event_log.h), including a log that is
-// still being written: next() only returns complete records and simply
-// reports "nothing yet" when the writer is mid-record.
+// Reads a legacy single-file event log (BABOLOG1/2, format in event_log.h),
+// including one that is still being written: next() only returns complete
+// records and simply reports "nothing yet" when the writer is mid-record.
+// babobot now records into the mmap event queue (event_queue.h); this reader
+// keeps older recordings readable.
 
 #include "event_log.h"
+#include "record.h"
 
 #include <cstdint>
 #include <string>
@@ -12,20 +15,6 @@
 #include <vector>
 
 namespace babo {
-
-// Every payload returned by LogReader is followed by at least this many
-// readable bytes. SIMD parsers (simdjson) read past the end of their input in
-// 64-byte blocks; with this guarantee they can parse in place, without a copy.
-inline constexpr size_t kPayloadPadding = 64;
-
-struct Record {
-    int64_t t;
-    int64_t kt;  // kernel receive timestamp, 0 if unknown (and always 0 in version 1 logs)
-    EventType type;
-    uint8_t op;
-    uint16_t conn;
-    std::string_view payload;  // points into the reader's buffer
-};
 
 class LogReader {
 public:

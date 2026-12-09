@@ -1,7 +1,9 @@
-// babodump: print a binary event log as text, one record per line.
+// babodump: print a recording (event queue directory, or a legacy .blog
+// file) as text, one record per line.
 //
-// Usage: babodump [-f | -s] FILE
-//   -f   keep following the file as it grows (like tail -f)
+// Usage: babodump [-f | -s] PATH
+//   -f   keep following a queue that is still being written, until it is
+//        closed (like tail -f); works from another process too
 //   -s   summary: how long received data waited in the kernel before it was
 //        logged (t - kt, step 8), as percentiles
 //
@@ -9,10 +11,8 @@
 // Payload bytes are printed as-is, except \n \r \t and other control bytes,
 // which are escaped so every record stays on one line (grep-friendly).
 
-#include "log_reader.h"
+#include "event_queue.h"
 #include "ws.h"
-
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -47,7 +47,7 @@ void append_escaped(std::string& out, std::string_view payload) {
 }  // namespace
 
 int summary(const char* path) {
-    LogReader reader(path);
+    EventTailer reader(path, EventTailer::Mode::Finished);
     Record rec;
     std::vector<int64_t> waits;  // ns
     uint64_t incoming = 0;
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
         }
     }
     if (!path) {
-        std::fprintf(stderr, "usage: %s [-f | -s] FILE\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [-f | -s] PATH\n", argv[0]);
         return 2;
     }
     if (stats) {
@@ -95,17 +95,12 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (follow) std::setvbuf(stdout, nullptr, _IOLBF, 0);  // show each record as it arrives
     try {
-        LogReader reader(path);
+        EventTailer reader(path, follow ? EventTailer::Mode::Follow : EventTailer::Mode::Finished);
         Record rec;
         std::string line;
-        for (;;) {
-            if (!reader.next(rec)) {
-                if (!follow) break;
-                std::fflush(stdout);
-                ::usleep(20'000);  // poll the growing file every 20ms
-                continue;
-            }
+        while (reader.next(rec)) {
             line.clear();
             line += std::to_string(rec.t);
             line += " conn=";

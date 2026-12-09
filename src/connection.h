@@ -3,14 +3,14 @@
 // One secure WebSocket connection: non-blocking TCP + sans-io TLS + sans-io
 // WebSocket. It never waits and never resolves DNS itself; the owner (Feed)
 // hands it addresses and tells it when its socket is readable or writable.
-// It logs every meaningful event to the EventLog.
+// It appends every meaningful event to the event queue.
 //
 // State flow:
 //   (begin) Resolving -> (connect) Connecting -> TlsHandshake -> WsHandshake -> Open -> Closed
 // A failed TCP connect moves on to the next address (tcp_attempt_failed);
 // when none are left, or on any other error, it goes to Closed with a reason.
 
-#include "event_log.h"
+#include "event_queue.h"
 #include "resolver.h"
 #include "tls.h"
 #include "ws.h"
@@ -34,7 +34,7 @@ public:
         std::string path = "/";
     };
 
-    Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventLog& log);
+    Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventAppender& log);
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -87,7 +87,7 @@ private:
     Config cfg_;  // must stay declared before tls_ (tls_ uses cfg_.host)
     TlsClient tls_;
     WsClient ws_;
-    EventLog& log_;
+    EventAppender& log_;
 
     std::vector<Address> addrs_;
     size_t next_addr_ = 0;

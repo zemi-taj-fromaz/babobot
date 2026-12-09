@@ -1,8 +1,12 @@
 #pragma once
 
-// Binary append-only event log.
+// Event types, clocks, and the legacy single-file log format.
 //
-// File layout (version 2):
+// babobot records into the mmap event queue (event_queue.h). The single-file
+// format below (EventLog writes it, LogReader reads it) is kept so older
+// recordings stay readable, and as the baseline in tests/queue_test.cpp.
+//
+// Legacy file layout (version 2):
 //   8-byte magic "BABOLOG2"
 //   then records back to back, no padding:
 //     u32 len     payload length in bytes

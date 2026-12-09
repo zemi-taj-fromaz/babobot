@@ -17,7 +17,7 @@
 // feeds) without the loop knowing anything about them.
 
 #include "connection.h"
-#include "event_log.h"
+#include "event_queue.h"
 #include "reactor.h"
 #include "resolver.h"
 
@@ -50,7 +50,7 @@ public:
         int64_t debug_disconnect_after_ns = 0;     // test hook: drop the first connection once (0 = off)
     };
 
-    Feed(Reactor& reactor, Resolver& resolver, EventLog& log, SSL_CTX* ctx, ConnIds& ids, Options opts);
+    Feed(Reactor& reactor, Resolver& resolver, EventAppender& log, SSL_CTX* ctx, ConnIds& ids, Options opts);
     ~Feed() override;
     Feed(const Feed&) = delete;
     Feed& operator=(const Feed&) = delete;
@@ -68,7 +68,7 @@ private:
 
     Reactor& reactor_;
     Resolver& resolver_;
-    EventLog& log_;
+    EventAppender& log_;
     SSL_CTX* ctx_;
     ConnIds& ids_;
     Options opts_;

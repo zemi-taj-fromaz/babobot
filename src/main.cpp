@@ -14,25 +14,24 @@
 //   record BEFORE sending it, and the state machine reads that record back.
 //   Thread 3 (resolver) only runs getaddrinfo() and hands answers back.
 //
-// Replay mode (--replay FILE): only thread 2's code, on a finished recording,
+// Replay mode (--replay DIR): only thread 2's code, on a finished recording,
 //   with no network. Its stdout must be byte-for-byte identical to the live
 //   run's stdout (scripts/check_replay.sh checks this).
 //
 // Usage:
-//   babobot [--log PATH] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]
+//   babobot [--log DIR] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]
 //           [--debug-disconnect-after SECONDS] [COIN ...]
 //   --spin     busy-spin both threads (never sleep): lowest latency, one full
 //              core each. Meant for a server with pinned, isolated cores.
 //   --pin-*    pin the networking / state machine thread to a CPU (Linux only)
-//   babobot --replay FILE
+//   babobot --replay DIR      (or a legacy .blog file)
 // State machine output goes to stdout; status messages go to stderr.
-// Read a log as text with: babodump FILE
+// Read a recording as text with: babodump DIR
 
 #include "action.h"
-#include "action_channel.h"
-#include "event_log.h"
+#include "action_queue.h"
+#include "event_queue.h"
 #include "feed.h"
-#include "log_reader.h"
 #include "reactor.h"
 #include "resolver.h"
 #include "state_machine.h"
@@ -60,12 +59,6 @@ namespace {
 
 constexpr int64_t kSecond = 1'000'000'000;
 
-// Reader wait strategy at the end of the file: spin briefly (lowest latency
-// while data is flowing), then sleep a little so a quiet feed costs no CPU.
-// TODO(step 9): replace file polling with a proper queue.
-constexpr int kSpinsBeforeSleep = 2000;
-constexpr auto kIdleSleep = std::chrono::microseconds(100);
-
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
@@ -76,39 +69,23 @@ struct ReadStats {
     bool ok = false;
 };
 
-// Thread 2 (and the whole of replay mode): read the log and feed the state
-// machine. Stops once the writer has finished AND every record it wrote has
-// been processed. In replay, `writer_done` is true from the start and
+// Thread 2 (and the whole of replay mode): take events from the queue and
+// feed the state machine until the queue is closed and fully read. In replay
 // `actions` is null: decisions are made (and printed) but never sent.
-ReadStats run_state_machine(const std::string& path, const std::atomic<bool>& writer_done,
-                            ActionChannel* actions, bool spin) {
+ReadStats run_state_machine(EventTailer& events, ActionQueue* actions) {
     ReadStats stats;
     try {
-        LogReader reader(path);
         StateMachine sm(stdout);
         Record rec;
-        auto feed = [&] {
+        while (events.next(rec)) {
             for (const Action& a : sm.update(rec)) {
-                if (actions) actions->push(a);
+                if (actions) actions->append(a);
             }
-        };
-        int idle = 0;
-        for (;;) {
-            if (reader.next(rec)) {
-                feed();
-                idle = 0;
-                continue;
-            }
-            if (writer_done.load(std::memory_order_acquire)) {
-                while (reader.next(rec)) feed();  // drain the tail
-                break;
-            }
-            if (!spin && ++idle > kSpinsBeforeSleep) std::this_thread::sleep_for(kIdleSleep);
         }
         std::fflush(stdout);
-        stats.records = reader.records_read();
-        stats.bytes = reader.bytes_read();
-        stats.incomplete_tail = reader.pending_bytes();
+        stats.records = events.records_read();
+        stats.bytes = events.bytes_read();
+        stats.incomplete_tail = events.incomplete_tail();
         stats.ok = true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "state machine: %s\n", e.what());
@@ -127,9 +104,15 @@ void warn_incomplete_tail(const ReadStats& s) {
 }
 
 int replay(const std::string& path) {
-    const std::atomic<bool> done{true};
     const auto start = std::chrono::steady_clock::now();  // only for the speed report
-    ReadStats s = run_state_machine(path, done, nullptr, false);
+    ReadStats s;
+    try {
+        EventTailer events(path, EventTailer::Mode::Finished);  // a recording: stop at its end
+        s = run_state_machine(events, nullptr);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "replay: %s\n", e.what());
+        return 1;
+    }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (!s.ok) return 1;
     std::fprintf(stderr, "replay: %llu records, %.1f MB in %.3f s (%.0f records/s)\n",
@@ -145,7 +128,7 @@ std::string default_log_path() {
     std::tm local{};
     localtime_r(&now, &local);
     char buf[64];
-    std::strftime(buf, sizeof buf, "logs/hl-%Y%m%d-%H%M%S.blog", &local);
+    std::strftime(buf, sizeof buf, "logs/hl-%Y%m%d-%H%M%S.q", &local);  // a queue directory
     return buf;
 }
 
@@ -159,9 +142,9 @@ void subscribe(Connection& c, const std::vector<std::string>& coins) {
 
 void usage(const char* argv0) {
     std::printf(
-        "usage: %s [--log PATH] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]\n"
+        "usage: %s [--log DIR] [--policy none|dry-once] [--spin] [--pin-net CPU] [--pin-sm CPU]\n"
         "          [--debug-disconnect-after SECONDS] [COIN ...]\n"
-        "       %s --replay FILE\n",
+        "       %s --replay DIR\n",
         argv0, argv0);
 }
 
@@ -245,7 +228,7 @@ int main(int argc, char** argv) {
     install_signal_handlers();
 
     SSL_CTX* ctx = TlsClient::make_ctx();
-    EventLog log(log_path);  // creates the file (and its magic) before thread 2 opens it
+    EventAppender log(log_path);  // creates the queue before thread 2 starts tailing it
     std::fprintf(stderr, "recording to %s (Ctrl+C to stop)\n", log_path.c_str());
 
     // Session settings go into the log, so the state machine (live and in
@@ -267,8 +250,7 @@ int main(int argc, char** argv) {
     if (spin) std::fprintf(stderr, "busy-spin on: networking and state machine threads each use a full core\n");
 
     Reactor reactor;
-    ActionChannel actions(spin ? std::function<void()>{} : [&reactor] { reactor.wakeup(); });
-    std::atomic<bool> recorder_done{false};
+    ActionQueue actions(spin ? std::function<void()>{} : [&reactor] { reactor.wakeup(); });
     ReadStats sm_stats;
     std::unique_ptr<Resolver> resolver;
     std::thread sm_thread;
@@ -277,17 +259,24 @@ int main(int argc, char** argv) {
         resolver = std::make_unique<Resolver>(reactor);
         sm_thread = std::thread([&] {
             pin("state machine", pin_sm);
-            sm_stats = run_state_machine(log_path, recorder_done, &actions, spin);
+            try {
+                EventTailer events(log.path(), EventTailer::Mode::Follow,
+                                   spin ? EventTailer::Wait::Spin : EventTailer::Wait::SpinThenSleep);
+                sm_stats = run_state_machine(events, &actions);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "state machine: %s\n", e.what());
+                g_stop = 1;
+            }
         });
     }
 
     // Action queue: drained after every pass. A new action wakes the reactor
     // (unless spinning), so it is logged and sent within microseconds.
     reactor.on_each_pass([&] {
-        while (Action* a = actions.front()) {
-            log.append(EventType::ActionOut, 0, format_action(*a));  // logged BEFORE sending
+        Action a;
+        while (actions.next(a)) {
+            log.append(EventType::ActionOut, 0, format_action(a));  // logged BEFORE sending
             // TODO(step 5): sign the order and send it to the exchange.
-            actions.pop();
         }
     });
 
@@ -307,7 +296,7 @@ int main(int argc, char** argv) {
 
     hyperliquid.shutdown("shutdown");
     log.append(EventType::SessionEnd, 0);
-    recorder_done.store(true, std::memory_order_release);  // after the last write
+    log.close();  // after the last append: the state machine finishes reading, then stops
     sm_thread.join();
     resolver.reset();  // joins the resolver thread
     SSL_CTX_free(ctx);

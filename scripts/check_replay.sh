@@ -24,7 +24,7 @@ policy="${POLICY:-dry-once}"
 cmake --build build >/dev/null
 
 dir="$(mktemp -d)"
-log="$dir/session.blog"
+log="$dir/session.q"
 echo "recording ${secs}s of ${coins[*]}, policy ${policy} (forced reconnect at $((secs / 2))s) into $dir"
 
 ./build/babobot --log "$log" --policy "$policy" --debug-disconnect-after "$((secs / 2))" "${coins[@]}" \

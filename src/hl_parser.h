@@ -23,7 +23,7 @@
 // prices, and emits a price-based BookDelta.
 
 #include "events.h"
-#include "log_reader.h"
+#include "record.h"
 
 #include <memory>
 

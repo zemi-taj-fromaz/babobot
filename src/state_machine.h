@@ -22,7 +22,7 @@
 #include "action.h"
 #include "decoder.h"
 #include "events.h"
-#include "log_reader.h"
+#include "record.h"
 
 #include <cstdint>
 #include <cstdio>

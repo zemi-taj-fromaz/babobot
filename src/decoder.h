@@ -9,7 +9,7 @@
 
 #include "events.h"
 #include "hl_parser.h"
-#include "log_reader.h"
+#include "record.h"
 
 #include <cstdint>
 #include <map>

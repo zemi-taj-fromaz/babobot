@@ -18,7 +18,7 @@ constexpr int64_t kMaxBackoff = 30 * kSecond;
 
 }  // namespace
 
-Feed::Feed(Reactor& reactor, Resolver& resolver, EventLog& log, SSL_CTX* ctx, ConnIds& ids, Options opts)
+Feed::Feed(Reactor& reactor, Resolver& resolver, EventAppender& log, SSL_CTX* ctx, ConnIds& ids, Options opts)
     : reactor_(reactor),
       resolver_(resolver),
       log_(log),

@@ -31,7 +31,7 @@ std::string errno_str(const char* what, int err) { return std::string(what) + ":
 
 }  // namespace
 
-Connection::Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventLog& log)
+Connection::Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventAppender& log)
     : id_(id), cfg_(std::move(cfg)), tls_(ctx, cfg_.host), log_(log) {}
 
 Connection::~Connection() { release_socket(); }

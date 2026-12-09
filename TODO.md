@@ -44,6 +44,15 @@ refer to the "How to HFT" guide.
 
 ## Log
 
-- [ ] Wrap the file in a queue interface; later a Chronicle-style
-      memory-mapped queue (step 9).
+- [x] Queue interface (step 9) and our own Chronicle-style mmap queue
+      (`event_queue.*`): ~0.08 us p50 / 0.21 us p99 append -> reader on the
+      Mac, vs 1.5 / 5.4 us with write()+read() (`build/queue_test`).
+- [ ] Queue index (message number -> segment + offset) to replay from the
+      middle of a long session.
+- [ ] Pre-touch pages on a background thread instead of the writer (p99.9 is
+      ~5 us, probably page faults); measure on Linux first.
+- [ ] `msync` policy, if a machine crash (not just a process crash) must not
+      lose the last seconds.
+- [ ] Clock note: CLOCK_REALTIME has only 1 us resolution on macOS, so log
+      timestamps on the Mac are microsecond-granular (Linux: nanoseconds).
 - [ ] zstd-compress finished logs for archiving (24h captures, step 13).

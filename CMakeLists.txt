@@ -48,6 +48,7 @@ endif()
 add_library(babo_core STATIC
     src/event_log.cpp
     src/log_reader.cpp
+    src/event_queue.cpp
     src/tls.cpp
     src/ws.cpp
     src/connection.cpp
@@ -74,3 +75,8 @@ target_compile_options(babobot PRIVATE ${BABO_WARNINGS})
 add_executable(babodump src/babodump.cpp)
 target_link_libraries(babodump PRIVATE babo_core)
 target_compile_options(babodump PRIVATE ${BABO_WARNINGS})
+
+# Event queue: correctness test + latency benchmark against the old file approach.
+add_executable(queue_test tests/queue_test.cpp)
+target_link_libraries(queue_test PRIVATE babo_core)
+target_compile_options(queue_test PRIVATE ${BABO_WARNINGS})
