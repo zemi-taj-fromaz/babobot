@@ -314,21 +314,29 @@ int main(int argc, char** argv) {
         }
     });
 
-    // 1-second tick, logged so the state machine can act when the market is
-    // quiet (timeouts, stale orders) without ever reading the clock itself.
-    reactor.add_timer(kSecond, /*repeat=*/true, [&log] { log.append(EventType::Timer, 0); });
-
+    // Every venue connection. Adding a venue (e.g. Polymarket) means adding
+    // an entry here; the tick and the shutdown below go through all of them.
     ConnIds conn_ids;
-    Feed hyperliquid(reactor, *resolver, log, ctx, conn_ids,
-                     Feed::Options{{"hyperliquid", "api.hyperliquid.xyz", 443, "/ws"},
-                                   [&coins](Connection& c) { subscribe(c, coins); },
-                                   debug_disconnect_after});
-    hyperliquid.start();
+    std::vector<std::unique_ptr<Feed>> feeds;
+    feeds.push_back(std::make_unique<Feed>(reactor, *resolver, log, ctx, conn_ids,
+                                           Feed::Options{{"hyperliquid", "api.hyperliquid.xyz", 443, "/ws"},
+                                                         [&coins](Connection& c) { subscribe(c, coins); },
+                                                         debug_disconnect_after}));
+    for (auto& f : feeds) f->start();
+
+    // The one 1-second tick for everything:
+    //   - a logged timer record, so the state machine can act when the market
+    //     is quiet (timeouts, stale orders) without ever reading the clock
+    //   - each feed's housekeeping: ping, stale data, timeouts, reconnect
+    reactor.add_timer(kSecond, /*repeat=*/true, [&log, &feeds] {
+        log.append(EventType::Timer, 0);
+        for (auto& f : feeds) f->tick();
+    });
 
     // The whole networking loop.
     while (!g_stop) reactor.run_once(spin ? 0 : -1);
 
-    hyperliquid.shutdown("shutdown");
+    for (auto& f : feeds) f->shutdown("shutdown");
     log.append(EventType::SessionEnd, 0);
     log.close();  // after the last append: the state machine finishes reading, then stops
     sm_thread.join();

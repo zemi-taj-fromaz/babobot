@@ -52,6 +52,8 @@ public:
     void unwatch(int fd);  // call BEFORE closing the fd
 
     // Timers: fire after `interval_ns`, then every `interval_ns` if `repeat`.
+    // Safe to call from inside a timer callback, including cancelling the
+    // timer that is firing (it is removed once its callback returns).
     TimerId add_timer(int64_t interval_ns, bool repeat, std::function<void()> cb);
     void cancel_timer(TimerId id);
 
@@ -75,7 +77,8 @@ private:
     struct Timer {
         std::function<void()> cb;
         bool repeat;
-        int fd;  // timerfd on Linux, -1 on macOS
+        int fd;                  // timerfd on Linux, -1 on macOS
+        bool cancelled = false;  // cancelled while its own callback was running
     };
 
     void dispatch_io(int fd, uint32_t gen, bool readable, bool writable, bool error);
@@ -85,8 +88,12 @@ private:
     std::unique_ptr<Backend> be_;
     std::unordered_map<int, Watch> watches_;
     uint32_t next_gen_ = 1;
-    std::unordered_map<TimerId, std::shared_ptr<Timer>> timers_;
+    // By value: references to elements stay valid when others are inserted
+    // (unordered_map never moves its nodes), and the firing timer is never
+    // erased during its own callback (deferred cancellation, see cancel_timer).
+    std::unordered_map<TimerId, Timer> timers_;
     TimerId next_timer_ = 1;
+    TimerId firing_ = 0;  // the timer whose callback is running, 0 = none
     std::vector<std::function<void()>> pass_hooks_;
 
     std::mutex post_mu_;

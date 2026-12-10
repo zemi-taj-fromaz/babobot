@@ -7,6 +7,9 @@
 // 2. Latency: messages appended at a steady pace; the reader measures how
 //    long each took from append to arrival. The mmap queue against the old
 //    approach (write() into a file + a reader polling it with read()).
+// 3. Writer stalls: how long append() itself takes on the writing thread
+//    (where page faults and segment roll-overs land), with the default 64 MB
+//    segments and with 1 MB segments (dozens of roll-overs).
 //
 // Usage: queue_test [SCRATCH_DIR]   (default: /tmp)
 
@@ -189,12 +192,54 @@ void bench_latency(const std::string& base) {
                 f.p50 / 1e3, f.p99 / 1e3, f.p999 / 1e3, f.max / 1e3);
 }
 
+// Writer-side cost: time spent inside append() (page faults and segment
+// roll-overs show up here), plus append -> reader latency, at a steady pace.
+void bench_writer(const std::string& base, size_t segment, const char* label) {
+    const uint64_t n = 200'000;
+    const std::string dir = fresh(base, "writer");
+    EventAppender app(dir, segment);
+    std::vector<int64_t> lat, cost;
+    lat.reserve(n);
+    cost.reserve(n);
+    std::atomic<bool> ready{false};
+    std::thread reader([&] {
+        EventTailer t(dir, EventTailer::Mode::Follow, EventTailer::Wait::Spin);
+        ready = true;
+        Record r;
+        while (t.next(r)) lat.push_back(now_ns() - sent_at(r.payload));
+    });
+    while (!ready) std::this_thread::yield();
+
+    std::string payload(200, 'x');
+    for (uint64_t i = 0; i < n; ++i) {
+        const int64_t until = mono_ns() + 20'000;
+        const int64_t t0 = now_ns();
+        std::memcpy(payload.data(), &t0, 8);
+        app.append(EventType::WsIn, 1, payload);
+        cost.push_back(now_ns() - t0);
+        while (mono_ns() < until) {
+        }
+    }
+    app.close();
+    reader.join();
+    std::system(("rm -rf '" + dir + "'").c_str());
+
+    const Latency c = summarize(cost), l = summarize(lat);
+    std::printf("  %-22s append()  p50 %6.2f  p99 %6.2f  p99.9 %7.2f  max %8.1f\n", label, c.p50 / 1e3, c.p99 / 1e3,
+                c.p999 / 1e3, c.max / 1e3);
+    std::printf("  %-22s -> reader p50 %6.2f  p99 %6.2f  p99.9 %7.2f  max %8.1f\n", "", l.p50 / 1e3, l.p99 / 1e3,
+                l.p999 / 1e3, l.max / 1e3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string base = argc > 1 ? argv[1] : "/tmp";
     test_correctness(base);
     bench_latency(base);
+    std::printf("writer stalls (200 B every 20 us, ~45 MB written), microseconds:\n");
+    bench_writer(base, kDefaultSegmentSize, "64 MB segments");
+    bench_writer(base, size_t(1) << 20, "1 MB segments (~45 rolls)");
     std::printf(g_failures ? "\nFAILED (%d)\n" : "\nall checks passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

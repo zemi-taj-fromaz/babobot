@@ -1,0 +1,596 @@
+<title>babobot Infrastructure</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: engineering schematic. One wide diagram with two thread lanes and the
+   event queue between them; a detail panel beside it; reference sections below. */
+:root {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --lane: #e8edf4;
+  --ink: #142033;
+  --muted: #5a6a7e;
+  --line: #c6d0dd;
+  --in: #2457c5;        /* market data, network -> state machine */
+  --out: #b8650f;       /* our actions, state machine -> network */
+  --det: #26785f;       /* deterministic part */
+  --select: #2457c5;
+  --code-bg: #eef2f7;
+  --font-sans: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f151d; --surface: #161f2b; --lane: #131b25; --ink: #e2e9f2; --muted: #93a2b5;
+    --line: #2d3b4d; --in: #6f9bff; --out: #ee9e48; --det: #5cc3a5; --select: #6f9bff; --code-bg: #1c2735;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f151d; --surface: #161f2b; --lane: #131b25; --ink: #e2e9f2; --muted: #93a2b5;
+  --line: #2d3b4d; --in: #6f9bff; --out: #ee9e48; --det: #5cc3a5; --select: #6f9bff; --code-bg: #1c2735;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.55;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 28px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px; }
+h1, h2, h3 { text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: 1.9rem; font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 1.25rem; font-weight: 600; }
+h3 { font-size: 1.05rem; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--font-mono); font-size: 0.86em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+.eyebrow { font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.lede { max-width: 68ch; color: var(--muted); }
+
+header { display: flex; flex-direction: column; gap: 10px; }
+.status { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.chip { font-size: 0.78rem; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); }
+.chip b { color: var(--ink); font-weight: 600; }
+.chip.done b { color: var(--det); }
+.chip.todo b { color: var(--out); }
+
+/* Diagram + detail panel */
+.explorer { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 20px; align-items: start; }
+@media (max-width: 980px) { .explorer { grid-template-columns: minmax(0, 1fr); } }
+.diagram { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; min-width: 0; }
+.diagram svg { display: block; width: 100%; min-width: 880px; height: auto; }
+.legend { display: flex; flex-wrap: wrap; gap: 16px; padding: 10px 16px; border-top: 1px solid var(--line); font-size: 0.8rem; color: var(--muted); min-width: 880px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 22px; height: 3px; border-radius: 2px; display: inline-block; }
+
+svg text { font-family: var(--font-sans); }
+.lane-bg { fill: var(--lane); stroke: var(--line); stroke-width: 1; }
+.lane-label { fill: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+.node { cursor: pointer; outline: none; }
+.node rect.box { fill: var(--surface); stroke: var(--line); stroke-width: 1.2; transition: stroke 120ms, stroke-width 120ms; }
+.node.det rect.box { stroke: var(--det); }
+.node.queue rect.box { fill: var(--lane); }
+.node:hover rect.box, .node:focus-visible rect.box { stroke: var(--select); stroke-width: 2; }
+.node.selected rect.box { stroke: var(--select); stroke-width: 2.6; }
+.node.dim { opacity: 0.45; }
+.node .t { fill: var(--ink); font-size: 13.5px; font-weight: 600; }
+.node .s { fill: var(--muted); font-size: 11px; }
+.node .m { fill: var(--muted); font-size: 10.5px; font-family: var(--font-mono); }
+.edge { fill: none; stroke-width: 1.8; }
+.edge.in { stroke: var(--in); }
+.edge.out { stroke: var(--out); }
+.edge.ctl { stroke: var(--muted); stroke-dasharray: 4 3; stroke-width: 1.3; }
+.edge-label { font-size: 10.5px; fill: var(--muted); font-family: var(--font-mono); }
+.edge-label.in { fill: var(--in); }
+.edge-label.out { fill: var(--out); }
+.seg { fill: var(--surface); stroke: var(--line); }
+.seg.hdr { fill: var(--in); stroke: none; opacity: 0.85; }
+.seg.act { fill: var(--out); stroke: none; opacity: 0.85; }
+.arrow-in { fill: var(--in); }
+.arrow-out { fill: var(--out); }
+.arrow-ctl { fill: var(--muted); }
+
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 18px 20px; display: flex; flex-direction: column; gap: 12px; position: sticky; top: calc(env(safe-area-inset-top, 0px) + 12px); min-width: 0; }
+@media (max-width: 980px) { .panel { position: static; } }
+.panel .kind { font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 600; }
+.panel .kind.net { color: var(--in); }
+.panel .kind.sm { color: var(--det); }
+.panel .kind.mid { color: var(--out); }
+.panel ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.files { display: flex; flex-direction: column; gap: 3px; border-top: 1px solid var(--line); padding-top: 10px; }
+.files div { display: flex; justify-content: space-between; gap: 12px; font-family: var(--font-mono); font-size: 0.8rem; }
+.files span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.step-tag { font-size: 0.8rem; color: var(--muted); }
+
+/* Reference sections */
+section { display: flex; flex-direction: column; gap: 14px; }
+.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px; }
+@media (max-width: 860px) { .two { grid-template-columns: minmax(0, 1fr); } }
+
+ol.flow { margin: 0; padding: 0; list-style: none; counter-reset: f; display: flex; flex-direction: column; gap: 0; }
+ol.flow li { counter-increment: f; display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+ol.flow li::before { content: counter(f); font-family: var(--font-mono); font-size: 0.8rem; color: var(--muted); padding-top: 2px; font-variant-numeric: tabular-nums; }
+ol.flow li.t1::before { color: var(--in); }
+ol.flow li.t2::before { color: var(--det); }
+ol.flow li.x::before { color: var(--out); }
+.who { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; margin-right: 6px; }
+.who.t1 { color: var(--in); } .who.t2 { color: var(--det); } .who.x { color: var(--out); }
+
+ol.reading { margin: 0; padding: 0; list-style: none; counter-reset: r; display: flex; flex-direction: column; gap: 8px; }
+ol.reading li { counter-increment: r; }
+ol.reading button {
+  width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px 10px 44px; position: relative; cursor: pointer; color: var(--ink); font: inherit;
+  display: flex; flex-direction: column; gap: 3px;
+}
+ol.reading button::before { content: counter(r); position: absolute; left: 14px; top: 10px; font-family: var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+ol.reading button:hover, ol.reading button:focus-visible { border-color: var(--select); outline: none; }
+ol.reading .files-line { font-family: var(--font-mono); font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; }
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; min-width: 640px; font-size: 0.86rem; }
+th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+tr:last-child td { border-bottom: none; }
+td:first-child { font-family: var(--font-mono); white-space: nowrap; }
+
+.gaps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+pre.cmd { margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; overflow-x: auto; font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.6; color: var(--ink); }
+pre.cmd .c { color: var(--muted); }
+footer { color: var(--muted); font-size: 0.8rem; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">babobot · C++ · state as of 10 Dec 2026</div>
+    <h1>babobot infrastructure</h1>
+    <p class="lede">Packets in, deterministic state machine, actions out, with everything recorded so any session can be replayed exactly. Click a box in the diagram to see what it does and where it lives in the code.</p>
+    <div class="status">
+      <span class="chip done"><b>done</b> steps 1–4, 7, 8, 9, 10 (paper), 11</span>
+      <span class="chip todo"><b>skipped</b> step 5: real orders, account, signing</span>
+      <span class="chip"><b>untested</b> Linux epoll, kernel timestamps</span>
+      <span class="chip"><b>5,403</b> lines in src/ and tests/</span>
+    </div>
+  </header>
+
+  <div class="explorer">
+    <div class="diagram">
+      <svg viewBox="0 0 1100 660" role="img" aria-label="babobot architecture: networking thread, event queue, state machine thread, action queue">
+        <defs>
+          <marker id="a-in" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow-in" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="a-out" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow-out" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="a-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="arrow-ctl" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+
+        <!-- lanes -->
+        <rect class="lane-bg" x="170" y="16" width="914" height="262" rx="10"/>
+        <text class="lane-label" x="186" y="38">Thread 1 · networking · reactor, never blocks</text>
+        <rect class="lane-bg" x="170" y="408" width="914" height="236" rx="10"/>
+        <text class="lane-label" x="186" y="430">Thread 2 · state machine · deterministic, time comes from records</text>
+
+        <!-- edges: market data in -->
+        <path class="edge in" d="M140,160 L198,160" marker-end="url(#a-in)" marker-start="url(#a-in)"/>
+        <text class="edge-label in" x="146" y="150">wss</text>
+        <path class="edge ctl" d="M372,160 L398,160" marker-end="url(#a-ctl)"/>
+        <path class="edge ctl" d="M588,148 L554,148" marker-end="url(#a-ctl)"/>
+        <text class="edge-label" x="556" y="141">on_io</text>
+        <path class="edge ctl" d="M554,172 L588,172" marker-end="url(#a-ctl)"/>
+        <text class="edge-label" x="556" y="167">watch</text>
+        <path class="edge ctl" d="M552,250 L576,250 L576,194 L588,194" marker-end="url(#a-ctl)"/>
+        <text class="edge-label" x="554" y="272">post</text>
+        <path class="edge ctl" d="M676,226 L676,202" marker-end="url(#a-ctl)"/>
+        <path class="edge in" d="M286,206 L286,312" marker-end="url(#a-in)"/>
+        <text class="edge-label in" x="294" y="268">append: ws_in, tcp_*, tls…</text>
+        <path class="edge ctl" d="M676,256 L676,312" marker-end="url(#a-ctl)"/>
+        <text class="edge-label" x="684" y="296">timer</text>
+        <path class="edge in" d="M286,382 L286,474" marker-end="url(#a-in)"/>
+        <text class="edge-label in" x="294" y="452">EventTailer.next()</text>
+        <path class="edge in" d="M150,347 L170,347" marker-start="url(#a-in)"/>
+
+        <!-- edges inside thread 2 -->
+        <path class="edge in" d="M366,520 L398,520" marker-end="url(#a-in)"/>
+        <path class="edge in" d="M572,500 L612,478" marker-end="url(#a-in)"/>
+        <path class="edge in" d="M572,540 L612,566" marker-end="url(#a-in)"/>
+        <path class="edge out" d="M698,506 L698,536" marker-end="url(#a-out)"/>
+        <text class="edge-label out" x="706" y="526">wanted</text>
+        <path class="edge out" d="M612,600 C590,600 560,592 552,566" marker-end="url(#a-out)"/>
+        <text class="edge-label out" x="520" y="616">record as Requested</text>
+
+        <!-- edges: our actions out -->
+        <path class="edge out" d="M786,580 L1018,580 L1018,394" marker-end="url(#a-out)"/>
+        <text class="edge-label out" x="808" y="572">Action (place / cancel)</text>
+        <path class="edge out" d="M1018,302 L1018,172 L936,172" marker-end="url(#a-out)"/>
+        <text class="edge-label out" x="942" y="164">next()</text>
+        <path class="edge out" d="M866,206 L866,312" marker-end="url(#a-out)"/>
+        <text class="edge-label out" x="874" y="268">append: action_out</text>
+        <path class="edge ctl" d="M1004,302 L1004,262 L936,262 L936,206" marker-end="url(#a-ctl)"/>
+        <text class="edge-label" x="944" y="256">wakeup</text>
+
+        <!-- exchange -->
+        <g class="node" data-id="exchange" tabindex="0" role="button" aria-label="Hyperliquid">
+          <rect class="box" x="16" y="116" width="124" height="88" rx="8"/>
+          <text class="t" x="30" y="144">Hyperliquid</text>
+          <text class="s" x="30" y="163">public market data</text>
+          <text class="m" x="30" y="184">l2 · trades</text>
+        </g>
+
+        <!-- thread 1 -->
+        <g class="node" data-id="conn" tabindex="0" role="button" aria-label="Connection">
+          <rect class="box" x="200" y="112" width="172" height="94" rx="8"/>
+          <text class="t" x="214" y="140">Connection</text>
+          <text class="s" x="214" y="159">TCP · TLS · WebSocket</text>
+          <text class="m" x="214" y="180">recvmsg + kernel ts</text>
+          <text class="m" x="214" y="196">sans-io, non-blocking</text>
+        </g>
+        <g class="node" data-id="feed" tabindex="0" role="button" aria-label="Feed">
+          <rect class="box" x="400" y="112" width="152" height="94" rx="8"/>
+          <text class="t" x="414" y="140">Feed</text>
+          <text class="s" x="414" y="159">keeps it connected</text>
+          <text class="m" x="414" y="180">ping · backoff</text>
+          <text class="m" x="414" y="196">timeouts</text>
+        </g>
+        <g class="node" data-id="resolver" tabindex="0" role="button" aria-label="Resolver">
+          <rect class="box" x="400" y="218" width="152" height="46" rx="8"/>
+          <text class="t" x="414" y="238">Resolver</text>
+          <text class="s" x="414" y="255">thread 3 · DNS</text>
+        </g>
+        <g class="node" data-id="reactor" tabindex="0" role="button" aria-label="Reactor">
+          <rect class="box" x="590" y="112" width="172" height="90" rx="8"/>
+          <text class="t" x="604" y="140">Reactor</text>
+          <text class="s" x="604" y="159">wait → call handler</text>
+          <text class="m" x="604" y="180">kqueue (Mac)</text>
+          <text class="m" x="604" y="196">epoll (Linux)</text>
+        </g>
+        <g class="node" data-id="timer" tabindex="0" role="button" aria-label="1 second timer">
+          <rect class="box" x="590" y="226" width="172" height="30" rx="8"/>
+          <text class="t" x="604" y="246">1 s timer</text>
+        </g>
+        <g class="node" data-id="drain" tabindex="0" role="button" aria-label="Action drain">
+          <rect class="box" x="790" y="112" width="146" height="94" rx="8"/>
+          <text class="t" x="804" y="140">Action drain</text>
+          <text class="s" x="804" y="159">after every pass</text>
+          <text class="m" x="804" y="180">log BEFORE send</text>
+          <text class="m" x="804" y="196">send: step 5</text>
+        </g>
+
+        <!-- event queue -->
+        <g class="node queue" data-id="queue" tabindex="0" role="button" aria-label="Event queue">
+          <rect class="box" x="170" y="312" width="770" height="70" rx="10"/>
+          <text class="t" x="186" y="336">Event queue</text>
+          <text class="s" x="186" y="354">mmap segments · the recording and the channel</text>
+          <text class="m" x="186" y="371">logs/hl-YYYYMMDD-HHMMSS.q/00000.babq …</text>
+          <rect class="seg hdr" x="560" y="330" width="8" height="34"/>
+          <rect class="seg" x="568" y="330" width="62" height="34"/>
+          <rect class="seg hdr" x="634" y="330" width="8" height="34"/>
+          <rect class="seg" x="642" y="330" width="40" height="34"/>
+          <rect class="seg act" x="686" y="330" width="8" height="34"/>
+          <rect class="seg" x="694" y="330" width="50" height="34"/>
+          <rect class="seg hdr" x="748" y="330" width="8" height="34"/>
+          <rect class="seg" x="756" y="330" width="78" height="34"/>
+          <rect class="seg" x="838" y="330" width="82" height="34" style="opacity:0.45"/>
+          <text class="m" x="842" y="351">0 = not yet</text>
+        </g>
+        <g class="node" data-id="replay" tabindex="0" role="button" aria-label="Replay and babodump">
+          <rect class="box" x="16" y="306" width="134" height="82" rx="8"/>
+          <text class="t" x="30" y="332">Other readers</text>
+          <text class="m" x="30" y="352">--replay DIR</text>
+          <text class="m" x="30" y="368">babodump [-f|-s]</text>
+        </g>
+        <g class="node" data-id="actionq" tabindex="0" role="button" aria-label="Action queue">
+          <rect class="box" x="956" y="302" width="128" height="92" rx="8"/>
+          <text class="t" x="970" y="328">ActionQueue</text>
+          <text class="s" x="970" y="347">SPSC ring</text>
+          <text class="m" x="970" y="366">rigtorp, lock-free</text>
+          <text class="m" x="970" y="382">thread 2 → 1</text>
+        </g>
+
+        <!-- thread 2 -->
+        <g class="node det" data-id="decoder" tabindex="0" role="button" aria-label="Decoder and Hyperliquid parser">
+          <rect class="box" x="200" y="474" width="166" height="94" rx="8"/>
+          <text class="t" x="214" y="502">Decoder</text>
+          <text class="s" x="214" y="521">+ HlParser</text>
+          <text class="m" x="214" y="542">raw JSON → events</text>
+          <text class="m" x="214" y="558">simdjson · zlib</text>
+        </g>
+        <g class="node det" data-id="tracker" tabindex="0" role="button" aria-label="State tracker">
+          <rect class="box" x="400" y="474" width="172" height="94" rx="8"/>
+          <text class="t" x="414" y="502">1 · StateTracker</text>
+          <text class="s" x="414" y="521">the only one reading records</text>
+          <text class="m" x="414" y="542">books · orders · position</text>
+          <text class="m" x="414" y="558">paper acks + fills</text>
+        </g>
+        <g class="node det" data-id="strategy" tabindex="0" role="button" aria-label="Strategy">
+          <rect class="box" x="612" y="446" width="174" height="60" rx="8"/>
+          <text class="t" x="626" y="472">2 · Strategy</text>
+          <text class="s" x="626" y="491">what I want: bid / ask</text>
+        </g>
+        <g class="node det" data-id="manager" tabindex="0" role="button" aria-label="Order manager">
+          <rect class="box" x="612" y="536" width="174" height="76" rx="8"/>
+          <text class="t" x="626" y="562">3 · OrderManager</text>
+          <text class="s" x="626" y="581">wanted vs actual</text>
+          <text class="m" x="626" y="600">place · wait · cancel</text>
+        </g>
+      </svg>
+      <div class="legend">
+        <span><i class="swatch" style="background: var(--in)"></i>market data, network → state machine</span>
+        <span><i class="swatch" style="background: var(--out)"></i>our decisions, state machine → network</span>
+        <span><i class="swatch" style="background: var(--muted)"></i>control (dashed)</span>
+        <span><i class="swatch" style="background: var(--det)"></i>deterministic: replays identically</span>
+      </div>
+    </div>
+
+    <aside class="panel" id="panel" aria-live="polite"></aside>
+  </div>
+
+  <section>
+    <div>
+      <div class="eyebrow">One market update, end to end</div>
+      <h2>A book change that moves our bid</h2>
+    </div>
+    <p class="lede">The path an <code>l2</code> diff takes when it moves the mid enough for the order manager to requote. Blue steps run on thread 1, green on thread 2, amber are our own actions crossing back.</p>
+    <ol class="flow">
+      <li class="t1"><div><span class="who t1">kernel</span>The packet arrives. On Linux the kernel stamps the arrival time, later stored as <code>kt</code>.</div></li>
+      <li class="t1"><div><span class="who t1">thread 1</span>The reactor wakes because the socket is readable and calls <code>Feed::on_io</code>, which calls <code>Connection::on_readable</code>.</div></li>
+      <li class="t1"><div><span class="who t1">thread 1</span><code>recvmsg</code> reads the bytes and the timestamp. OpenSSL decrypts them through memory BIOs; it never touches the socket.</div></li>
+      <li class="t1"><div><span class="who t1">thread 1</span>The WebSocket frame is parsed in place and handed over as a <code>string_view</code>, with no copy.</div></li>
+      <li class="t1"><div><span class="who t1">thread 1</span><code>EventAppender::append(ws_in, payload, kt)</code> copies it into the mapped segment and writes the header word last, with a release store.</div></li>
+      <li class="t2"><div><span class="who t2">thread 2</span><code>EventTailer::next()</code> sees a non-zero header (acquire load) and returns a <code>Record</code> pointing into the mapped file.</div></li>
+      <li class="t2"><div><span class="who t2">thread 2</span><code>HlParser</code>: base64, then raw deflate, then JSON. Diff positions become prices and the result is a <code>BookDelta</code>.</div></li>
+      <li class="t2"><div><span class="who t2">thread 2</span><code>StateTracker</code> applies the delta to the book and prints <code>bid=… ask=… mid=…</code>.</div></li>
+      <li class="t2"><div><span class="who t2">thread 2</span><code>Strategy</code> computes the wanted quotes with <code>compute_quotes</code>: spread around the mid, skewed by inventory.</div></li>
+      <li class="t2"><div><span class="who t2">thread 2</span><code>OrderManager</code> sees our resting bid is more than <code>requote_bps</code> away from the wanted one and plans a cancel.</div></li>
+      <li class="x"><div><span class="who x">thread 2 → 1</span>The tracker records <code>CancelRequested</code> at once, the <code>Action</code> goes into the SPSC queue, and the reactor is woken.</div></li>
+      <li class="x"><div><span class="who x">thread 1</span>The action drain appends <code>action_out</code> before sending. In paper mode nothing is sent; step 5 would sign and send here.</div></li>
+      <li class="t2"><div><span class="who t2">thread 2</span>The tracker reads its own <code>action_out</code>, checks it matches the oldest pending decision, and marks the order <code>Cancelled</code> (paper ack).</div></li>
+      <li class="t2"><div><span class="who t2">thread 2</span>On the next record that side has no order, so the order manager places the new bid, and the same path repeats.</div></li>
+    </ol>
+  </section>
+
+  <section>
+    <div>
+      <div class="eyebrow">Exploring the code</div>
+      <h2>Reading order</h2>
+    </div>
+    <p class="lede">Follow the data. Each step highlights its part of the diagram above.</p>
+    <ol class="reading" id="reading"></ol>
+  </section>
+
+  <div class="two">
+    <section>
+      <div>
+        <div class="eyebrow">What a recording contains</div>
+        <h2>Record types</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Type</th><th>Payload</th><th>Used by</th></tr></thead>
+          <tbody>
+            <tr><td>session_start</td><td>venue, coins, policy, strategy parameters</td><td>tracker config, strategy choice</td></tr>
+            <tr><td>tcp_connecting</td><td><code>venue=… host=… port=…</code></td><td>decoder: conn → venue</td></tr>
+            <tr><td>dns_resolved</td><td>source (dns or cache), addresses</td><td>debugging</td></tr>
+            <tr><td>tcp_connect</td><td>address, <code>rx_ts=kernel|none</code></td><td>debugging</td></tr>
+            <tr><td>tcp_attempt_failed</td><td>address and reason; next address follows</td><td>debugging</td></tr>
+            <tr><td>tcp_open · tls_open</td><td>TLS version and cipher</td><td>connection state</td></tr>
+            <tr><td>http_request · http_response</td><td>raw WebSocket upgrade</td><td>debugging</td></tr>
+            <tr><td>ws_open</td><td>—</td><td>connection state</td></tr>
+            <tr><td>ws_in</td><td>raw message as received, with <code>kt</code></td><td>parser: books, trades</td></tr>
+            <tr><td>ws_out</td><td>raw message, logged before sending</td><td>debugging</td></tr>
+            <tr><td>timer</td><td>— (one per second)</td><td>lets the state machine act when quiet</td></tr>
+            <tr><td>action_out</td><td><code>place|cancel venue cloid coin side px sz decided_t</code></td><td>tracker: Requested → Sent / Live</td></tr>
+            <tr><td>tcp_close · connect_failed</td><td><code>reason=…</code></td><td>tracker: book invalid</td></tr>
+            <tr><td>session_end</td><td>—</td><td>summary and state digest</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <div>
+        <div class="eyebrow">Before trusting it with money</div>
+        <h2>Known gaps</h2>
+      </div>
+      <ul class="gaps">
+        <li><b>Step 5 skipped.</b> No account, no order signing, no real acks or fills. Paper mode simulates them.</li>
+        <li><b>Paper fills are optimistic.</b> They ignore the queue ahead of us and fees. They test logic, not profitability.</li>
+        <li><b>Linux untested.</b> The epoll backend and kernel timestamps compile only on Linux. Docker or a server is needed.</li>
+        <li><b>One book per venue and coin.</b> Redundant connections to one venue would write into the same book.</li>
+        <li><b>No Polymarket adapter yet.</b> A new Feed and parser producing the same events; nothing above them changes.</li>
+        <li><b>Churn.</b> 287 places and 218 cancels in 2 minutes at <code>--requote-bps 1</code> on BTC.</li>
+        <li><b>Queue extras.</b> No index for starting mid-session, no background page pre-toucher, no <code>msync</code>.</li>
+      </ul>
+      <p class="step-tag">The full list is in <code>TODO.md</code>.</p>
+    </section>
+  </div>
+
+  <section>
+    <div>
+      <div class="eyebrow">Quick reference</div>
+      <h2>Commands</h2>
+    </div>
+    <pre class="cmd"><span class="c"># build</span>
+cmake -S . -B build &amp;&amp; cmake --build build
+
+<span class="c"># record only, or paper market making</span>
+./build/babobot BTC ETH
+./build/babobot --policy paper-mm --spread-bps 1 --max-inv 0.006 --size 0.002 BTC
+
+<span class="c"># replay a recording: output must match the live run byte for byte</span>
+./build/babobot --replay logs/hl-20261210-090000.q
+
+<span class="c"># read a recording; follow a live one; kernel wait summary (Linux)</span>
+./build/babodump logs/hl-20261210-090000.q | grep action_out
+./build/babodump -f logs/hl-20261210-090000.q
+./build/babodump -s logs/hl-20261210-090000.q
+
+<span class="c"># checks</span>
+POLICY=paper-mm scripts/check_replay.sh 60 BTC
+./build/strategy_test
+./build/queue_test</pre>
+  </section>
+
+  <footer>Generated from the babobot sources on 10 Dec 2026. Line counts are from <code>wc -l</code>.</footer>
+</div>
+
+<script>
+(function () {
+  const C = {
+    exchange: {
+      kind: ["net", "Outside"], title: "Hyperliquid", step: "Step 1",
+      what: "The venue. babobot connects to its public WebSocket without an account and subscribes, per coin, to l2 (one book snapshot, then compressed diffs about every 0.5 s) and trades.",
+      rules: ["Public data only: no orders reach it yet.", "The l2 diff format was worked out from live data and checked against l2Book snapshots (45 of 45 identical).", "Polymarket would be a second Feed and parser, producing the same events."],
+      files: [["main.cpp · subscribe()", 340]]
+    },
+    conn: {
+      kind: ["net", "Thread 1"], title: "Connection", step: "Steps 1 and 8",
+      what: "One secure WebSocket: non-blocking TCP, TLS through OpenSSL memory BIOs, and our own WebSocket framing. It never waits and never resolves DNS itself.",
+      rules: ["States: Resolving → Connecting → TlsHandshake → WsHandshake → Open → Closed.", "Tries every DNS address before giving up.", "Each recvmsg is decrypted and parsed at once, so every event gets the kernel timestamp of the read that completed it.", "Incoming events are logged as soon as they are seen, outgoing ones before they are sent."],
+      files: [["connection.h / .cpp", 428], ["tls.h / .cpp", 155], ["ws.h / .cpp", 278], ["rx_timestamp.h", 68]]
+    },
+    feed: {
+      kind: ["net", "Thread 1"], title: "Feed", step: "Step 7",
+      what: "Keeps one logical connection to a venue alive. Owns the current Connection and everything around it that used to live in the main loop.",
+      rules: ["DNS through the Resolver; falls back to the last good addresses.", "Reconnect backoff 1 → 2 → 4 → … 30 s.", "Own 1 s housekeeping on the monotonic clock: ping after 30 s quiet, reconnect after 60 s without data, give up a TCP attempt after 10 s and a handshake after 15 s.", "Write interest only while data waits to be sent."],
+      files: [["feed.h / .cpp", 244]]
+    },
+    resolver: {
+      kind: ["net", "Thread 3"], title: "Resolver", step: "Step 7",
+      what: "Runs the blocking getaddrinfo() on its own thread and posts the answer back to the reactor, so the network loop never waits on DNS.",
+      rules: ["Never touches the log or a connection.", "Answers for a connection that is already gone are ignored."],
+      files: [["resolver.h / .cpp", 128]]
+    },
+    reactor: {
+      kind: ["net", "Thread 1"], title: "Reactor", step: "Step 7",
+      what: "The whole network loop: wait until something is ready, then call whoever registered for it. It knows nothing about exchanges, TLS or orders.",
+      rules: ["kqueue on macOS; epoll + timerfd + eventfd on Linux (written, not yet run).", "Level-triggered: unread data is reported again on the next pass.", "Registration generations drop stale events after a socket closes.", "--spin: run_once(0), never sleeps."],
+      files: [["reactor.h / .cpp", 193], ["reactor_backend.h", 35], ["reactor_kqueue.cpp", 127], ["reactor_epoll.cpp", 140], ["main.cpp · the loop", 340]]
+    },
+    timer: {
+      kind: ["net", "Thread 1"], title: "1 s timer", step: "Step 7",
+      what: "A kernel timer on the reactor that appends a timer record every second.",
+      rules: ["Gives the state machine a tick when the market is quiet (timeouts, stale orders) without reading the clock itself.", "In replay the ticks come from the recording, so decisions stay identical."],
+      files: [["main.cpp", 340]]
+    },
+    drain: {
+      kind: ["mid", "Thread 1"], title: "Action drain", step: "Steps 4 and 5",
+      what: "Runs after every reactor pass: takes actions from the ActionQueue and appends each one as action_out before it would be sent.",
+      rules: ["Thread 1 stays the only writer of the recording.", "Logging before sending means a crash mid-send still leaves the intent on record.", "Step 5 (skipped) would sign the order and send it here."],
+      files: [["main.cpp · on_each_pass", 340]]
+    },
+    queue: {
+      kind: ["mid", "Between threads"], title: "Event queue", step: "Steps 1 and 9",
+      what: "Our own single-writer version of Chronicle Queue: memory-mapped 64 MB segments. It is both the recording and the channel, so the state machine reads exactly the bytes that are stored.",
+      rules: ["Message: [u32 header | type op conn | t | kt | payload], 8-byte aligned.", "The writer copies the message, then stores the header with a release store; the reader acquire-loads it. No locks, no system call per message.", "EOF moves readers to the next segment; END closes the queue, also for other processes.", "Measured append → reader: 0.08 µs p50, 0.21 µs p99 (the old file approach: 1.5 / 5.4 µs)."],
+      files: [["event_queue.h / .cpp", 461], ["record.h", 27], ["event_log.h / .cpp · types, clocks", 233], ["log_reader.h / .cpp · old .blog files", 138], ["tests/queue_test.cpp", 200]]
+    },
+    replay: {
+      kind: ["mid", "Other readers"], title: "Replay and babodump", step: "Step 3",
+      what: "Any number of readers can tail the queue. --replay runs only thread 2's code on a finished recording; its output must be byte-for-byte identical to the live run.",
+      rules: ["scripts/check_replay.sh records, forces a reconnect, replays and compares.", "babodump prints records; -f follows a live queue from another process; -s summarizes t − kt.", "After a kill -9 (no END marker), replay reads every complete message and stops."],
+      files: [["main.cpp · replay()", 340], ["babodump.cpp", 131], ["scripts/check_replay.sh", 0]]
+    },
+    actionq: {
+      kind: ["mid", "Thread 2 → 1"], title: "ActionQueue", step: "Steps 4 and 9",
+      what: "A lock-free single-producer single-consumer ring (rigtorp::SPSCQueue) carrying fixed-size Action structs from the state machine to the network thread.",
+      rules: ["Actions are already recorded through action_out, so an in-memory ring is the right tool here.", "The producer wakes the reactor (EVFILT_USER or eventfd) unless spinning.", "Client order ids are the session id plus a counter: deterministic and unique."],
+      files: [["action_queue.h", 64], ["action.h / .cpp", 143]]
+    },
+    decoder: {
+      kind: ["sm", "Thread 2"], title: "Decoder and HlParser", step: "Step 2",
+      what: "Turns raw records into venue-independent events. Connection records become ConnEvents; ws_in on a Hyperliquid connection goes to HlParser.",
+      rules: ["simdjson parses straight from the queue's memory (64 bytes of padding guaranteed).", "l2 diffs: base64 → raw deflate → JSON; positions are turned into prices, giving a BookDelta.", "A diff that does not fit the book marks it invalid until a fresh snapshot.", "Prices are exact integers (×10⁸), never double."],
+      files: [["decoder.h / .cpp", 110], ["hl_parser.h / .cpp", 328], ["events.h", 111], ["fixed_point.h / .cpp", 96]]
+    },
+    tracker: {
+      kind: ["sm", "Thread 2 · state machine 1"], title: "StateTracker", step: "Steps 2–4, 10, 11",
+      what: "The only part that reads records. It keeps the picture of the world and makes no decisions.",
+      rules: ["Books (std::map by price), connections, our orders with every status including pending ones, position and cash.", "Paper mode: an order is Live once its action_out is in the log; public trades at or through our price fill it.", "Session configuration comes from session_start, so replay uses the same settings.", "digest(): a fingerprint of the whole state, printed at session_end."],
+      files: [["state_tracker.h / .cpp", 604]]
+    },
+    strategy: {
+      kind: ["sm", "Thread 2 · state machine 2"], title: "Strategy", step: "Steps 10 and 11",
+      what: "Says only which orders it wants right now. It never cancels and does not know about pending orders.",
+      rules: ["PaperMm: bid and ask around the mid. The side that keeps filling moves to s / (1 − x), the other side to s · (1 − x).", "Prices rounded in our favour and never crossing the other side; tick rules are per venue.", "TODO: helpers for expressing desired orders once strategies change often.", "tests/strategy_test.cpp checks the guide's worked example."],
+      files: [["strategies.h / .cpp", 121], ["strategy.h / .cpp · compute_quotes", 162], ["tests/strategy_test.cpp", 69]]
+    },
+    manager: {
+      kind: ["sm", "Thread 2 · state machine 3"], title: "OrderManager", step: "Step 11",
+      what: "Compares what the strategy wants with what we have, including pending states, and decides the actions that close the gap.",
+      rules: ["Nothing there and something wanted: place.", "An action in flight: wait. This prevents duplicate orders.", "Resting and within requote_bps: leave it, keeping queue position.", "Resting but wrong or unwanted: cancel; the replacement follows once the cancel is confirmed."],
+      files: [["order_manager.h / .cpp", 111], ["state_machine.h / .cpp · wiring", 95]]
+    }
+  };
+
+  const READING = [
+    { title: "Who starts what", files: "main.cpp", ids: ["reactor", "timer", "drain", "replay"] },
+    { title: "The network side", files: "reactor.* → feed.* → connection.* → tls.* / ws.*", ids: ["reactor", "feed", "conn", "resolver"] },
+    { title: "The recording, which is also the channel", files: "event_queue.* · record.h", ids: ["queue"] },
+    { title: "Raw bytes to common events", files: "decoder.* → hl_parser.* → events.h · fixed_point.*", ids: ["decoder"] },
+    { title: "The three state machines", files: "state_machine.* → state_tracker.* → strategies.* + strategy.* → order_manager.*", ids: ["tracker", "strategy", "manager"] },
+    { title: "Actions back to the network", files: "action_queue.h · action.*", ids: ["actionq", "drain"] },
+    { title: "Known holes", files: "TODO.md", ids: [] }
+  ];
+
+  const nodes = Array.from(document.querySelectorAll(".node"));
+  const panel = document.getElementById("panel");
+
+  function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+
+  function show(id, group) {
+    const c = C[id];
+    if (!c) return;
+    nodes.forEach(function (n) {
+      const nid = n.getAttribute("data-id");
+      n.classList.toggle("selected", nid === id);
+      n.classList.toggle("dim", Array.isArray(group) && group.length > 0 && group.indexOf(nid) < 0);
+    });
+    const files = c.files.map(function (f) {
+      return "<div><span>" + esc(f[0]) + "</span><span>" + (f[1] ? f[1] + " lines" : "") + "</span></div>";
+    }).join("");
+    panel.innerHTML =
+      '<div class="kind ' + c.kind[0] + '">' + esc(c.kind[1]) + "</div>" +
+      "<h3>" + esc(c.title) + "</h3>" +
+      "<p>" + esc(c.what) + "</p>" +
+      "<ul>" + c.rules.map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("") + "</ul>" +
+      '<div class="files">' + files + "</div>" +
+      '<div class="step-tag">' + esc(c.step) + " of the guide</div>";
+  }
+
+  nodes.forEach(function (n) {
+    const id = n.getAttribute("data-id");
+    n.addEventListener("click", function () { show(id); });
+    n.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(id); }
+    });
+  });
+
+  const list = document.getElementById("reading");
+  READING.forEach(function (r) {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.innerHTML = "<strong>" + esc(r.title) + '</strong><span class="files-line">' + esc(r.files) + "</span>";
+    b.addEventListener("click", function () {
+      if (!r.ids.length) {
+        nodes.forEach(function (n) { n.classList.remove("dim", "selected"); });
+        return;
+      }
+      show(r.ids[0], r.ids);
+      document.querySelector(".explorer").scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    li.appendChild(b);
+    list.appendChild(li);
+  });
+
+  show("queue");
+})();
+</script>

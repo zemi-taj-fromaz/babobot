@@ -35,6 +35,11 @@ refer to the "How to HFT" guide.
       the first real `t - kt` numbers.
 - [ ] Hardware RX timestamps (NIC support needed; check what the server offers).
 - [ ] TCP keepalive / smaller `SO_RCVBUF` tuning, measured once on the server.
+- [ ] `--spin` on a server: user-space timers (deadline check each pass on
+      the TSC / `CNTVCT_EL0`) instead of kernel timers, so a pass costs no
+      `kevent`/`epoll_wait` syscall just to learn a timer expired. Measure
+      whether TSC timestamps in the log are worth it vs `clock_gettime`
+      (~20-30 ns via vDSO). Needs invariant TSC, calibration, VM check.
 
 ## Strategy (step 10, paper mode)
 

@@ -29,17 +29,11 @@ Feed::Feed(Reactor& reactor, Resolver& resolver, EventAppender& log, SSL_CTX* ct
 
 Feed::~Feed() { shutdown("shutdown"); }
 
-void Feed::start() {
-    housekeeping_timer_ = reactor_.add_timer(kSecond, /*repeat=*/true, [this] { housekeeping(); });
-    connect_now();
-}
+void Feed::start() { connect_now(); }
 
 void Feed::shutdown(std::string_view reason) {
     if (stopped_) return;
     stopped_ = true;
-    for (Reactor::TimerId t : {housekeeping_timer_, reconnect_timer_, debug_timer_}) {
-        if (t) reactor_.cancel_timer(t);
-    }
     if (conn_) {
         conn_->close(reason);
         conn_.reset();
@@ -47,7 +41,7 @@ void Feed::shutdown(std::string_view reason) {
 }
 
 void Feed::connect_now() {
-    reconnect_timer_ = 0;
+    reconnect_at_ = 0;
     if (stopped_) return;
 
     conn_ = std::make_unique<Connection>(ids_.take(), opts_.cfg, ctx_, log_);
@@ -64,11 +58,7 @@ void Feed::connect_now() {
         backoff_ns_ = kMinBackoff;
         std::fprintf(stderr, "connected (conn %u)\n", unsigned(c.id()));
         if (!ever_opened_ && opts_.debug_disconnect_after_ns > 0) {
-            debug_timer_ = reactor_.add_timer(opts_.debug_disconnect_after_ns, false, [this] {
-                debug_timer_ = 0;
-                if (conn_) conn_->close("debug: forced disconnect");
-                after_conn_call();
-            });
+            debug_at_ = mono_ns() + opts_.debug_disconnect_after_ns;
         }
         ever_opened_ = true;
         if (opts_.on_open) opts_.on_open(c);
@@ -101,9 +91,22 @@ void Feed::on_io(bool readable, bool writable, bool error) {
     after_conn_call();
 }
 
-void Feed::housekeeping() {
-    if (!conn_) return;
+// Called once a second by the shared 1 s tick. Everything here compares
+// monotonic times already in memory; the network is touched only when
+// something is actually due (a ping, a reconnect, a timeout).
+void Feed::tick() {
+    if (stopped_) return;
     const int64_t now = mono_ns();
+    if (!conn_) {
+        if (reconnect_at_ != 0 && now >= reconnect_at_) connect_now();  // backoff elapsed
+        return;
+    }
+    if (debug_at_ != 0 && now >= debug_at_) {  // test hook: drop the connection once
+        debug_at_ = 0;
+        conn_->close("debug: forced disconnect");
+        after_conn_call();
+        return;
+    }
     const int64_t in_state = now - conn_->state_since_mono();
     switch (conn_->state()) {
     case Connection::State::Resolving:
@@ -147,7 +150,7 @@ void Feed::on_closed() {
     conn_.reset();  // its socket was already unregistered (on_socket_closing)
     if (stopped_) return;
     std::fprintf(stderr, "disconnected, reconnecting in %llds\n", (long long)(backoff_ns_ / kSecond));
-    reconnect_timer_ = reactor_.add_timer(backoff_ns_, /*repeat=*/false, [this] { connect_now(); });
+    reconnect_at_ = mono_ns() + backoff_ns_;  // the next tick at or after this reconnects
     backoff_ns_ = std::min(backoff_ns_ * 2, kMaxBackoff);
 }
 

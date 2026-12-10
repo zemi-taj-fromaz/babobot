@@ -89,3 +89,10 @@ target_compile_options(queue_test PRIVATE ${BABO_WARNINGS})
 add_executable(strategy_test tests/strategy_test.cpp)
 target_link_libraries(strategy_test PRIVATE babo_core)
 target_compile_options(strategy_test PRIVATE ${BABO_WARNINGS})
+
+# Reactor timers (deferred cancellation), with AddressSanitizer + UBSan: built
+# from the reactor sources directly so they are instrumented too.
+add_executable(reactor_test tests/reactor_test.cpp src/reactor.cpp ${BABO_REACTOR_BACKEND})
+target_include_directories(reactor_test PRIVATE src)
+target_compile_options(reactor_test PRIVATE ${BABO_WARNINGS} -fsanitize=address,undefined -fno-omit-frame-pointer)
+target_link_options(reactor_test PRIVATE -fsanitize=address,undefined)

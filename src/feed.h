@@ -7,10 +7,13 @@
 //   - DNS through the Resolver (never blocks), with the last good addresses
 //     as a fallback when DNS fails
 //   - reconnect with exponential backoff (1s, 2s, 4s ... 30s)
-//   - its own 1-second housekeeping timer (monotonic clock):
+//   - housekeeping in tick(), which the owner calls from one shared 1-second
+//     timer (Feed has no timers of its own; everything below is a deadline on
+//     the monotonic clock, checked once a second):
 //       ping when nothing was sent for 30s (Hyperliquid drops idle connections)
 //       reconnect when nothing was received for 60s
 //       give up a TCP attempt after 10s, a TLS/WebSocket handshake after 15s
+//       reconnect once the backoff has elapsed (so to the next second)
 //   - registering the socket with the reactor, and write interest only while
 //     there is data waiting to be sent
 // Several Feeds can run side by side on one reactor (second venue, redundant
@@ -56,13 +59,13 @@ public:
     Feed& operator=(const Feed&) = delete;
 
     void start();
+    void tick();  // once a second, from the owner's shared 1 s timer
     void shutdown(std::string_view reason);  // closes the connection, stops reconnecting
 
 private:
     void on_io(bool readable, bool writable, bool error) override;
     void connect_now();
     void on_resolved(uint64_t attempt, Resolver::Result r);
-    void housekeeping();
     void after_conn_call();  // react to what the connection did: closed? write interest?
     void on_closed();
 
@@ -80,9 +83,8 @@ private:
     uint64_t attempt_ = 0;  // ignores DNS answers for an older connection
     std::vector<Address> last_good_addrs_;
     int64_t backoff_ns_;
-    Reactor::TimerId housekeeping_timer_ = 0;
-    Reactor::TimerId reconnect_timer_ = 0;
-    Reactor::TimerId debug_timer_ = 0;
+    int64_t reconnect_at_ = 0;  // mono_ns deadline for the next connection, 0 = none pending
+    int64_t debug_at_ = 0;      // mono_ns deadline for the test disconnect, 0 = none
     bool ever_opened_ = false;
     bool stopped_ = false;
 };

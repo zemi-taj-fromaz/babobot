@@ -9,7 +9,7 @@ namespace babo {
 Reactor::Reactor() : be_(std::make_unique<Backend>()) {}
 
 Reactor::~Reactor() {
-    for (auto& [id, t] : timers_) be_->remove_timer(id, t->fd);
+    for (auto& [id, t] : timers_) be_->remove_timer(id, t.fd);
 }
 
 void Reactor::watch(int fd, Handler* h, bool want_write) {
@@ -35,14 +35,21 @@ void Reactor::unwatch(int fd) {
 Reactor::TimerId Reactor::add_timer(int64_t interval_ns, bool repeat, std::function<void()> cb) {
     TimerId id = next_timer_++;
     int fd = be_->add_timer(id, interval_ns, repeat);
-    timers_[id] = std::make_shared<Timer>(Timer{std::move(cb), repeat, fd});
+    timers_.emplace(id, Timer{std::move(cb), repeat, fd});
     return id;
 }
 
 void Reactor::cancel_timer(TimerId id) {
     auto it = timers_.find(id);
     if (it == timers_.end()) return;
-    be_->remove_timer(id, it->second->fd);
+    if (id == firing_) {
+        // Cancelled from inside its own callback: erasing now would destroy
+        // the std::function that is executing. dispatch_timer removes it
+        // once the callback has returned.
+        it->second.cancelled = true;
+        return;
+    }
+    be_->remove_timer(id, it->second.fd);
     timers_.erase(it);
 }
 
@@ -75,13 +82,17 @@ void Reactor::dispatch_io(int fd, uint32_t gen, bool readable, bool writable, bo
 void Reactor::dispatch_timer(TimerId id) {
     auto it = timers_.find(id);
     if (it == timers_.end()) return;  // cancelled earlier in this batch
-    std::shared_ptr<Timer> t = it->second;  // keeps the callback alive even if it cancels itself
-    be_->ack_timer(t->fd);
-    if (!t->repeat) {
-        be_->remove_timer(id, t->fd);
-        timers_.erase(it);
+    Timer& t = it->second;            // stays valid: this element is not erased until we're done
+    be_->ack_timer(t.fd);
+
+    firing_ = id;
+    t.cb();  // may add timers, cancel others, or cancel this one (deferred)
+    firing_ = 0;
+
+    if (t.cancelled || !t.repeat) {
+        be_->remove_timer(id, t.fd);  // one-shot kqueue timers are already gone: ignored
+        timers_.erase(id);
     }
-    t->cb();
 }
 
 void Reactor::dispatch_wakeup() {
