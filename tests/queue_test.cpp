@@ -18,6 +18,9 @@
 #include "log_reader.h"
 
 #include <unistd.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -48,6 +51,14 @@ std::string payload_for(uint64_t i) {
     std::string s(size_t((i * 7919) % 1000), '\0');
     for (size_t k = 0; k < s.size(); ++k) s[k] = char((i + k * 31) & 0xff);
     return s;
+}
+
+// macOS can't pin threads; the closest thing is asking for the highest QoS
+// class, which makes the scheduler prefer the performance cores.
+void prefer_fast_core() {
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 }
 
 std::string fresh(const std::string& base, const char* name) {
@@ -203,12 +214,14 @@ void bench_writer(const std::string& base, size_t segment, const char* label) {
     cost.reserve(n);
     std::atomic<bool> ready{false};
     std::thread reader([&] {
+        prefer_fast_core();
         EventTailer t(dir, EventTailer::Mode::Follow, EventTailer::Wait::Spin);
         ready = true;
         Record r;
         while (t.next(r)) lat.push_back(now_ns() - sent_at(r.payload));
     });
     while (!ready) std::this_thread::yield();
+    prefer_fast_core();
 
     std::string payload(200, 'x');
     for (uint64_t i = 0; i < n; ++i) {

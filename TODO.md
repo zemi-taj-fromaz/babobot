@@ -64,8 +64,23 @@ refer to the "How to HFT" guide.
       Mac, vs 1.5 / 5.4 us with write()+read() (`build/queue_test`).
 - [ ] Queue index (message number -> segment + offset) to replay from the
       middle of a long session.
-- [ ] Pre-touch pages on a background thread instead of the writer (p99.9 is
-      ~5 us, probably page faults); measure on Linux first.
+- [x] Background pre-toucher (`event_queue.cpp`): touches 8 MB ahead of the
+      writer, prepares the next segment at 50 %, unmaps old ones. append()
+      on the Mac: p99 3 us -> 0.08 us, p99.9 9.5 us -> 0.17 us, worst case
+      (segment roll) 4.4 ms -> ~30 us (`build/queue_test`).
+- [x] Reader side touch-ahead: the tailer faults its own mapping in while it
+      waits for data (one page per check). No measurable change on the Mac:
+      reader p99.9 stays ~2-6 us, max up to ~0.5 ms, so page faults were not
+      the main cause of that tail. Suspects (unverified): scheduler
+      preemption with 3 busy threads, efficiency cores on Apple Silicon.
+      Re-measure on Linux with pinned, isolated cores; keep or drop the
+      tailer touch-ahead based on that.
+- [ ] Huge pages for the queue: regular files on ext4/APFS can't use them;
+      needs a hugetlbfs or tmpfs (`huge=always`) directory for the queue,
+      then copying finished segments to disk. Only if page-table/TLB costs
+      show up in measurements on the server.
+- [ ] Pin the pre-toucher to a non-critical core on the server (it must not
+      share a core with the networking thread).
 - [ ] `msync` policy, if a machine crash (not just a process crash) must not
       lose the last seconds.
 - [ ] Clock note: CLOCK_REALTIME has only 1 us resolution on macOS, so log
