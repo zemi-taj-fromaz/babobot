@@ -86,3 +86,9 @@ refer to the "How to HFT" guide.
 - [ ] Clock note: CLOCK_REALTIME has only 1 us resolution on macOS, so log
       timestamps on the Mac are microsecond-granular (Linux: nanoseconds).
 - [ ] zstd-compress finished logs for archiving (24h captures, step 13).
+
+## Polymarket
+
+- [ ] The plan for Polymarket windows (Binance feed, lead-lag, recorder,
+      fair value, honest paper fills, strategy) is in `docs/polymarket-plan.md`.
+      Start there.

@@ -1,4 +1,5 @@
 <title>babobot Infrastructure</title>
+<meta name="claude:search" content="An interactive architecture diagram of a C++ trading bot: networking thread, memory-mapped event queue with a page pre-toucher, deterministic state machine thread and a lock-free action queue. Click a box to see what it does and which source files implement it. Also covers one market update end to end, record types, known gaps and build commands. A system schematic or engineering overview.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -152,14 +153,14 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <div class="wrap">
   <header>
-    <div class="eyebrow">babobot · C++ · state as of 10 Dec 2026</div>
+    <div class="eyebrow">babobot · C++ · state as of 11 Dec 2026</div>
     <h1>babobot infrastructure</h1>
     <p class="lede">Packets in, deterministic state machine, actions out, with everything recorded so any session can be replayed exactly. Click a box in the diagram to see what it does and where it lives in the code.</p>
     <div class="status">
       <span class="chip done"><b>done</b> steps 1–4, 7, 8, 9, 10 (paper), 11</span>
       <span class="chip todo"><b>skipped</b> step 5: real orders, account, signing</span>
       <span class="chip"><b>untested</b> Linux epoll, kernel timestamps</span>
-      <span class="chip"><b>5,403</b> lines in src/ and tests/</span>
+      <span class="chip"><b>5,770</b> lines in src/ and tests/</span>
     </div>
   </header>
 
@@ -196,6 +197,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
         <path class="edge in" d="M286,382 L286,474" marker-end="url(#a-in)"/>
         <text class="edge-label in" x="294" y="452">EventTailer.next()</text>
         <path class="edge in" d="M150,347 L170,347" marker-start="url(#a-in)"/>
+        <path class="edge ctl" d="M150,520 L160,520 L160,372 L170,372" marker-end="url(#a-ctl)"/>
 
         <!-- edges inside thread 2 -->
         <path class="edge in" d="M366,520 L398,520" marker-end="url(#a-in)"/>
@@ -285,6 +287,13 @@ footer { color: var(--muted); font-size: 0.8rem; }
           <text class="t" x="30" y="332">Other readers</text>
           <text class="m" x="30" y="352">--replay DIR</text>
           <text class="m" x="30" y="368">babodump [-f|-s]</text>
+        </g>
+        <g class="node" data-id="pretoucher" tabindex="0" role="button" aria-label="Queue pre-toucher">
+          <rect class="box" x="16" y="474" width="134" height="94" rx="8"/>
+          <text class="t" x="30" y="502">Pre-toucher</text>
+          <text class="s" x="30" y="521">thread 4 · queue</text>
+          <text class="m" x="30" y="542">touch 8 MB ahead</text>
+          <text class="m" x="30" y="558">next seg at 50 %</text>
         </g>
         <g class="node" data-id="actionq" tabindex="0" role="button" aria-label="Action queue">
           <rect class="box" x="956" y="302" width="128" height="92" rx="8"/>
@@ -406,7 +415,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
         <li><b>One book per venue and coin.</b> Redundant connections to one venue would write into the same book.</li>
         <li><b>No Polymarket adapter yet.</b> A new Feed and parser producing the same events; nothing above them changes.</li>
         <li><b>Churn.</b> 287 places and 218 cancels in 2 minutes at <code>--requote-bps 1</code> on BTC.</li>
-        <li><b>Queue extras.</b> No index for starting mid-session, no background page pre-toucher, no <code>msync</code>.</li>
+        <li><b>Queue extras.</b> No index for starting mid-session, no <code>msync</code>, no huge pages. The reader's p99.9 tail on the Mac (~2–6 µs) is still unexplained.</li>
       </ul>
       <p class="step-tag">The full list is in <code>TODO.md</code>.</p>
     </section>
@@ -438,7 +447,7 @@ POLICY=paper-mm scripts/check_replay.sh 60 BTC
 ./build/queue_test</pre>
   </section>
 
-  <footer>Generated from the babobot sources on 10 Dec 2026. Line counts are from <code>wc -l</code>.</footer>
+  <footer>Generated from the babobot sources on 11 Dec 2026. Line counts are from <code>wc -l</code>.</footer>
 </div>
 
 <script>
@@ -489,8 +498,14 @@ POLICY=paper-mm scripts/check_replay.sh 60 BTC
     queue: {
       kind: ["mid", "Between threads"], title: "Event queue", step: "Steps 1 and 9",
       what: "Our own single-writer version of Chronicle Queue: memory-mapped 64 MB segments. It is both the recording and the channel, so the state machine reads exactly the bytes that are stored.",
-      rules: ["Message: [u32 header | type op conn | t | kt | payload], 8-byte aligned.", "The writer copies the message, then stores the header with a release store; the reader acquire-loads it. No locks, no system call per message.", "EOF moves readers to the next segment; END closes the queue, also for other processes.", "Measured append → reader: 0.08 µs p50, 0.21 µs p99 (the old file approach: 1.5 / 5.4 µs)."],
-      files: [["event_queue.h / .cpp", 461], ["record.h", 27], ["event_log.h / .cpp · types, clocks", 233], ["log_reader.h / .cpp · old .blog files", 138], ["tests/queue_test.cpp", 200]]
+      rules: ["Message: [u32 header | type op conn | t | kt | payload], 8-byte aligned.", "The writer copies the message, then stores the header with a release store; the reader acquire-loads it. No locks, no system call per message.", "EOF moves readers to the next segment; END closes the queue, also for other processes.", "Measured append → reader: 0.08 µs p50, 0.21 µs p99 (the old file approach: 1.5 / 5.4 µs).", "The writer only copies into pages the pre-toucher (thread 4) already faulted in; a roll-over takes a segment that is already prepared.", "Readers touch their own mapping ahead while they wait for data, one page per check. No measurable change on the Mac yet; re-measure on Linux with pinned cores."],
+      files: [["event_queue.h / .cpp", 661], ["record.h", 27], ["event_log.h / .cpp · types, clocks", 233], ["log_reader.h / .cpp · old .blog files", 138], ["tests/queue_test.cpp", 258]]
+    },
+    pretoucher: {
+      kind: ["mid", "Thread 4 · owned by the appender"], title: "Queue pre-toucher", step: "Step 9",
+      what: "A background thread that does everything slow in the queue ahead of time, so append() on the networking thread is only a memory copy and a release store.",
+      rules: ["Touches pages 8 MB ahead of the writer with an atomic compare-and-swap 0 → 0 on each page's first word: the page fault (and the sparse-file block allocation) happens here, and it can never overwrite a message.", "Once the writer is half way through a segment, it creates, maps and touches the next one.", "Unmaps finished segments, so munmap never runs on the networking thread.", "If it falls behind nothing breaks: the writer takes the fault or creates the segment itself. Segment numbers are claimed under a mutex, so no file is created twice.", "Linux: mlock keeps segments in RAM (needs ulimit -l). Blocks SIGINT and SIGTERM so Ctrl+C reaches thread 1.", "On the Mac: append p99 3 → 0.08 µs, p99.9 9.5 → 0.17 µs, worst case at a segment roll 4.4 ms → ~30 µs.", "TODO: pin it to a non-critical core on the server, away from thread 1."],
+      files: [["event_queue.cpp · run_toucher, touch_pages", 550], ["tests/queue_test.cpp", 258]]
     },
     replay: {
       kind: ["mid", "Other readers"], title: "Replay and babodump", step: "Step 3",
@@ -533,7 +548,7 @@ POLICY=paper-mm scripts/check_replay.sh 60 BTC
   const READING = [
     { title: "Who starts what", files: "main.cpp", ids: ["reactor", "timer", "drain", "replay"] },
     { title: "The network side", files: "reactor.* → feed.* → connection.* → tls.* / ws.*", ids: ["reactor", "feed", "conn", "resolver"] },
-    { title: "The recording, which is also the channel", files: "event_queue.* · record.h", ids: ["queue"] },
+    { title: "The recording, which is also the channel", files: "event_queue.* · record.h", ids: ["queue", "pretoucher"] },
     { title: "Raw bytes to common events", files: "decoder.* → hl_parser.* → events.h · fixed_point.*", ids: ["decoder"] },
     { title: "The three state machines", files: "state_machine.* → state_tracker.* → strategies.* + strategy.* → order_manager.*", ids: ["tracker", "strategy", "manager"] },
     { title: "Actions back to the network", files: "action_queue.h · action.*", ids: ["actionq", "drain"] },
