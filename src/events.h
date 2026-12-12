@@ -92,6 +92,20 @@ struct Trade {
     int64_t trade_id;
 };
 
+// Best bid and offer (top of book), from its own stream: sent on each block
+// in which it changed, more often than the l2 diffs (~2/s).
+struct BookTop {
+    int64_t t;
+    uint16_t conn;
+    Venue venue;
+    std::string_view coin;
+    int64_t exch_time_ms;
+    bool has_bid, has_ask;  // a side can be empty (null)
+    Px bid_px, ask_px;
+    Qty bid_sz, ask_sz;
+    uint32_t bid_orders, ask_orders;
+};
+
 struct DecodeError {
     int64_t t;
     uint16_t conn;
@@ -117,13 +131,14 @@ struct SchemaNotice {
 // can inline (no vtable lookup per book update or trade).
 template <typename S>
 concept EventSink = requires(S& s, const ConnEvent& c, const BookSnapshot& b, const BookDelta& d,
-                             const BookInvalid& i, const Trade& t, const DecodeError& e,
+                             const BookInvalid& i, const Trade& t, const BookTop& top, const DecodeError& e,
                              const SchemaNotice& n) {
     s.on_conn(c);
     s.on_book(b);
     s.on_book_delta(d);
     s.on_book_invalid(i);
     s.on_trade(t);
+    s.on_bbo(top);
     s.on_decode_error(e);
     s.on_schema_notice(n);
 };

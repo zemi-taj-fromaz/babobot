@@ -56,6 +56,7 @@ struct NullSink {
     void on_trade(const Trade&) {}
     void on_decode_error(const DecodeError&) {}
     void on_schema_notice(const SchemaNotice&) {}
+    void on_bbo(const BookTop&) {}
 };
 
 }  // namespace

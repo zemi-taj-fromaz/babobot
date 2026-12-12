@@ -298,7 +298,10 @@ void StateTracker::on_conn(const ConnEvent& e) {
         // TODO(step 13): with redundant connections to one venue, books must be
         // tracked per connection, and only that connection's books invalidated.
         for (auto& [key, book] : books_) {
-            if (key.first == e.venue) book.valid = false;
+            if (key.first == e.venue) {
+                book.valid = false;
+                book.top.valid = false;
+            }
         }
         conns_.erase(e.conn);  // ids are never reused
     }
@@ -349,6 +352,19 @@ void StateTracker::on_book_delta(const BookDelta& e) {
     }
     b.exch_time_ms = e.exch_time_ms;
     if (b.valid) print_top(e.coin, b);
+}
+
+void StateTracker::on_bbo(const BookTop& e) {
+    Top& top = books_[BookKey{e.venue, std::string(e.coin)}].top;  // coin fits std::string's inline buffer: no heap
+    top.valid = true;
+    top.has_bid = e.has_bid;
+    top.has_ask = e.has_ask;
+    top.bid_px = e.bid_px;
+    top.ask_px = e.ask_px;
+    top.bid_sz = e.bid_sz;
+    top.ask_sz = e.ask_sz;
+    top.exch_time_ms = e.exch_time_ms;
+    top.local_t = e.t;
 }
 
 void StateTracker::on_book_invalid(const BookInvalid& e) {
@@ -421,6 +437,14 @@ uint64_t StateTracker::digest() const {
         h.u64(b.valid);
         h.u64(uint64_t(b.exch_time_ms));
         h.u64(uint64_t(b.last_trade_px));
+        if (b.top.local_t != 0) {  // only once a bbo was seen: older recordings keep their digests
+            h.u64(b.top.valid);
+            h.u64(uint64_t(b.top.bid_px));
+            h.u64(uint64_t(b.top.ask_px));
+            h.u64(uint64_t(b.top.bid_sz));
+            h.u64(uint64_t(b.top.ask_sz));
+            h.u64(uint64_t(b.top.exch_time_ms));
+        }
         h.u64(b.bids.size());
         for (const Level& l : b.bids) {
             h.u64(uint64_t(l.px));

@@ -138,7 +138,19 @@ private:
     size_t n_ = 0;
 };
 
+// Top of book from the venue's bbo stream (separate from the l2 ladder: it
+// arrives more often, so it can be ahead of the ladder's best levels).
+struct Top {
+    bool valid = false;  // false until the first bbo, and after a disconnect
+    bool has_bid = false, has_ask = false;
+    Px bid_px = 0, ask_px = 0;
+    Qty bid_sz = 0, ask_sz = 0;
+    int64_t exch_time_ms = 0;
+    int64_t local_t = 0;  // when it arrived
+};
+
 struct Book {
+    Top top;               // from the bbo stream
     BookSide<true> bids;   // best (highest) bid first
     BookSide<false> asks;  // best (lowest) ask first
     int64_t exch_time_ms = 0;
@@ -205,6 +217,7 @@ public:
     void on_book_delta(const BookDelta& e);
     void on_book_invalid(const BookInvalid& e);
     void on_trade(const Trade& e);
+    void on_bbo(const BookTop& e);
     void on_decode_error(const DecodeError& e);
     void on_schema_notice(const SchemaNotice& n);
 

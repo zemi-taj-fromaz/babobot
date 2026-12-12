@@ -202,6 +202,8 @@ struct HlParser::Impl {
             });
         } else if (channel == "trades") {
             trades(rec, c);
+        } else if (channel == "bbo") {
+            bbo(rec, c);
         } else if (channel == "subscriptionResponse" || channel == "pong") {
             c.skip_value();  // expected, no market state
         } else {
@@ -473,6 +475,109 @@ struct HlParser::Impl {
         t.px = px;
         t.sz = sz;
         return true;
+    }
+
+    // ---- bbo ----------------------------------------------------------------
+    // Fast path: the exact layout Hyperliquid sends,
+    //   {"coin":"BTC","time":1797080741652,"bbo":[{"px":"..","sz":"..","n":22},{...}]}
+    // matched byte for byte (no key lookups, no whitespace handling). Anything
+    // else (other order, a null side, extra fields) goes to the general path.
+    static bool level_fast(JsonCursor& c, Px& px, Qty& sz, uint32_t& n) {
+        if (!c.literal_if(R"({"px":")") || !parse_fixed(c.string_rest(), px)) return false;
+        if (!c.literal_if(R"(,"sz":")") || !parse_fixed(c.string_rest(), sz)) return false;
+        if (!c.literal_if(R"(,"n":)")) return false;
+        n = uint32_t(c.uint64());
+        return c.literal_if("}");
+    }
+    bool bbo_fast(JsonCursor& c, BookTop& b) {
+        if (!c.literal_if(R"({"coin":")")) return false;
+        b.coin = c.string_rest();
+        if (!c.literal_if(R"(,"time":)")) return false;
+        b.exch_time_ms = c.int64();
+        if (!c.literal_if(R"(,"bbo":[)")) return false;
+        if (!level_fast(c, b.bid_px, b.bid_sz, b.bid_orders)) return false;
+        if (!c.literal_if(",")) return false;
+        if (!level_fast(c, b.ask_px, b.ask_sz, b.ask_orders)) return false;
+        if (!c.literal_if("]}")) return false;
+        b.has_bid = b.has_ask = true;
+        return true;
+    }
+
+    void bbo(const Record& rec, JsonCursor& c) {
+        BookTop& b = out.top;
+        b = BookTop{};
+        b.t = rec.t;
+        b.conn = rec.conn;
+        b.venue = Venue::Hyperliquid;
+        const char* start = c.pos();
+        bool fast = false;
+        try {
+            fast = bbo_fast(c, b);
+        } catch (const ScanError&) {
+            fast = false;  // the general path decides and reports
+        }
+        if (!fast) {
+            c.seek(start);
+            const size_t notices_before = out.notices.size();
+            bool layout_known = true;  // false when a side is null (allowed, documented)
+            b = BookTop{};
+            b.t = rec.t;
+            b.conn = rec.conn;
+            b.venue = Venue::Hyperliquid;
+            unsigned have = 0;
+            c.object([&](std::string_view key) {
+                if (key == "coin") {
+                    b.coin = c.string();
+                    have |= 1;
+                } else if (key == "time") {
+                    b.exch_time_ms = c.int64();
+                    have |= 2;
+                } else if (key == "bbo") {
+                    size_t sides = 0;
+                    c.array([&](size_t i) {
+                        if (i > 1) throw ScanError{"bbo with more than two sides"};
+                        ++sides;
+                        if (c.null_if()) {
+                            layout_known = false;
+                            return;  // that side of the book is empty
+                        }
+                        Px px = 0;
+                        Qty sz = 0;
+                        uint32_t n = 0;
+                        unsigned got = 0;
+                        c.object([&](std::string_view k) {
+                            if (k == "px") {
+                                px = decimal(c);
+                                got |= 1;
+                            } else if (k == "sz") {
+                                sz = decimal(c);
+                                got |= 2;
+                            } else if (k == "n") {
+                                n = uint32_t(c.uint64());
+                                got |= 4;
+                            } else {
+                                unknown_field(rec, c, "bbo level", k);
+                            }
+                        });
+                        if (got != 7) throw ScanError{"bbo level without px, sz or n"};
+                        (i == 0 ? b.has_bid : b.has_ask) = true;
+                        (i == 0 ? b.bid_px : b.ask_px) = px;
+                        (i == 0 ? b.bid_sz : b.ask_sz) = sz;
+                        (i == 0 ? b.bid_orders : b.ask_orders) = n;
+                    });
+                    if (sides != 2) throw ScanError{"bbo without two sides"};
+                    have |= 4;
+                } else {
+                    unknown_field(rec, c, "bbo", key);
+                }
+            });
+            if (have != 7) throw ScanError{"bbo without coin, time or bbo"};
+            if (layout_known && out.notices.size() == notices_before) {
+                note(rec, "bbo", "field order differs from the expected layout", /*breaking=*/false);
+            }
+        }
+        if (b.has_bid && b.has_ask && b.bid_px >= b.ask_px) throw ScanError{"bbo crossed: bid >= ask"};
+        out.seq.push_back({ParsedEvents::Kind::Top, 0});
     }
 
     void trades(const Record& rec, JsonCursor& c) {

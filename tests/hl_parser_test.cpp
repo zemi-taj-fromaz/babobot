@@ -22,6 +22,14 @@ struct CountSink {
     void on_conn(const ConnEvent&) {}
     void on_book(const BookSnapshot&) { ++books; }
     void on_book_delta(const BookDelta&) { ++deltas; }
+    int bbos = 0;
+    BookTop last_bbo{};
+    std::string last_bbo_coin;  // the event's coin is a view into the message: copy it
+    void on_bbo(const BookTop& b) {
+        ++bbos;
+        last_bbo = b;
+        last_bbo_coin = std::string(b.coin);
+    }
     void on_book_invalid(const BookInvalid&) {}
     void on_trade(const Trade& t) {
         ++trades;
@@ -135,6 +143,40 @@ int main() {
         CountSink s = run(R"({"channel":"l2","data":{"u":{"c":"BTC","t":2,"l":[[],[]],"r":[[],[]]}}x)");
         check("u diff with trailing junk: error", s.errors == 1 && s.deltas == 0);
     }
+
+    std::printf("bbo:\n");
+    {
+        CountSink s = run(
+            R"({"channel":"bbo","data":{"coin":"BTC","time":5,"bbo":[{"px":"47753.0","sz":"5.42687","n":22},{"px":"47754.0","sz":"0.5","n":3}]}})");
+        const BookTop& b = s.last_bbo;
+        check("the expected layout (fast path, no notice)",
+              s.bbos == 1 && s.errors == 0 && s.breaking + s.warnings == 0 && b.has_bid && b.has_ask &&
+                  b.bid_px == 47753 * kScale && b.ask_px == 47754 * kScale && b.bid_sz == 542687000 &&
+                  b.bid_orders == 22 && b.exch_time_ms == 5 && s.last_bbo_coin == "BTC");
+    }
+    {
+        CountSink s = run(R"({"channel":"bbo","data":{"coin":"BTC","time":5,"bbo":[null,{"px":"2.0","sz":"1.0","n":1}]}})");
+        check("an empty side (null): accepted, no notice",
+              s.bbos == 1 && !s.last_bbo.has_bid && s.last_bbo.has_ask && s.breaking + s.warnings == 0 && s.errors == 0);
+    }
+    {
+        CountSink s = run(
+            R"({"channel":"bbo","data":{"bbo":[{"sz":"1.0","px":"1.0","n":1},{"px":"2.0","sz":"1.0","n":1}],"time":5,"coin":"BTC"}})");
+        check("different field order: read, warning", s.bbos == 1 && s.warnings == 1 && s.breaking == 0 &&
+                                                          s.last_bbo.bid_px == kScale,
+              s.last_notice);
+    }
+    {
+        CountSink s = run(
+            R"({"channel":"bbo","data":{"coin":"BTC","time":5,"bbo":[{"px":"1.0","sz":"1.0","n":1,"q":1},{"px":"2.0","sz":"1.0","n":1}]}})");
+        check("unknown field in a bbo level: breaking", s.breaking == 1 && s.bbos == 1, s.last_notice);
+    }
+    expect_error("bbo crossed (bid >= ask)",
+                 R"({"channel":"bbo","data":{"coin":"BTC","time":5,"bbo":[{"px":"3.0","sz":"1.0","n":1},{"px":"2.0","sz":"1.0","n":1}]}})");
+    expect_error("bbo with one side",
+                 R"({"channel":"bbo","data":{"coin":"BTC","time":5,"bbo":[{"px":"1.0","sz":"1.0","n":1}]}})");
+    expect_error("bbo price as a number",
+                 R"({"channel":"bbo","data":{"coin":"BTC","time":5,"bbo":[{"px":1.0,"sz":"1.0","n":1},{"px":"2.0","sz":"1.0","n":1}]}})");
 
     std::printf("schema monitoring:\n");
     {

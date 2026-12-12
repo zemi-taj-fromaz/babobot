@@ -36,13 +36,14 @@ namespace babo {
 struct ParsedEvents {
     static constexpr size_t kMaxInvalid = 64;
     static constexpr size_t kMaxNotices = 64;
-    enum class Kind : uint8_t { Book, Delta, Invalid, Trade, Error, Notice };
+    enum class Kind : uint8_t { Book, Delta, Invalid, Trade, Top, Error, Notice };
     std::vector<std::pair<Kind, uint32_t>> seq;  // events in order; the index is into `trades` / `invalids`
     BookSnapshot book{};
     BookDelta delta{};
     std::vector<BookInvalid> invalids;
     DecodeError error{};
     std::vector<Trade> trades;
+    BookTop top{};  // at most one per message
     std::vector<SchemaNotice> notices;  // views point into the parser's own storage
     std::string delta_coin;                                  // owns the coin name delta.coin points at
     std::array<std::array<char, 32>, kMaxInvalid> invalid_coins{};  // own the names invalids[i].coin point at
@@ -101,6 +102,7 @@ public:
             case ParsedEvents::Kind::Delta: sink.on_book_delta(p.delta); break;
             case ParsedEvents::Kind::Invalid: sink.on_book_invalid(p.invalids[index]); break;
             case ParsedEvents::Kind::Trade: sink.on_trade(p.trades[index]); break;
+            case ParsedEvents::Kind::Top: sink.on_bbo(p.top); break;
             case ParsedEvents::Kind::Error: sink.on_decode_error(p.error); break;
             case ParsedEvents::Kind::Notice: sink.on_schema_notice(p.notices[index]); break;
             }

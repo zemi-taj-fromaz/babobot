@@ -129,6 +129,12 @@ public:
         return std::string_view(start, size_t(p_++ - start));
     }
 
+    // A JSON null at the cursor (after whitespace)? Consumes it if so.
+    bool null_if() {
+        ws();
+        return literal_if("null");
+    }
+
     // After the top-level value: only whitespace may follow.
     void finish() {
         ws();

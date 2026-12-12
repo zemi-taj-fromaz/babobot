@@ -101,6 +101,10 @@ add_executable(schema_inventory tools/schema_inventory.cpp)
 target_link_libraries(schema_inventory PRIVATE babo_core ZLIB::ZLIB)
 target_compile_options(schema_inventory PRIVATE ${BABO_WARNINGS})
 
+add_executable(bbo_vs_l2 tools/bbo_vs_l2.cpp)
+target_link_libraries(bbo_vs_l2 PRIVATE babo_core)
+target_compile_options(bbo_vs_l2 PRIVATE ${BABO_WARNINGS})
+
 add_executable(decode_dump tests/decode_dump.cpp)
 target_link_libraries(decode_dump PRIVATE babo_core)
 target_compile_options(decode_dump PRIVATE ${BABO_WARNINGS})

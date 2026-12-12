@@ -167,8 +167,10 @@ std::string default_log_path() {
 
 void subscribe(Connection& c, const std::vector<std::string>& coins) {
     for (const auto& coin : coins) {
-        // "l2": one book snapshot, then incremental diffs (every change).
+        // "l2": one book snapshot, then incremental diffs (~2 per second).
         c.send_text(R"({"method":"subscribe","subscription":{"type":"l2","c":")" + coin + R"("}})");
+        // "bbo": best bid/ask, sent on each block in which it changed.
+        c.send_text(R"({"method":"subscribe","subscription":{"type":"bbo","coin":")" + coin + R"("}})");
         c.send_text(R"({"method":"subscribe","subscription":{"type":"trades","coin":")" + coin + R"("}})");
     }
 }

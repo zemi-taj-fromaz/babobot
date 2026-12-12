@@ -80,6 +80,7 @@ public:
     }
     void on_decode_error(const DecodeError&) {}
     void on_schema_notice(const SchemaNotice&) {}
+    void on_bbo(const BookTop&) {}
 
 private:
     std::map<uint16_t, int64_t> open_at_;  // conn -> when its WebSocket opened (local time)

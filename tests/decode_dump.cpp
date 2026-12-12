@@ -44,6 +44,11 @@ struct DumpSink {
     void on_decode_error(const DecodeError& e) {
         std::printf("%" PRId64 " error %.*s\n", e.t, int(e.what.size()), e.what.data());
     }
+    void on_bbo(const BookTop& b) {
+        std::printf("%" PRId64 " bbo %.*s exch=%" PRId64 " %d:%" PRId64 "x%" PRId64 " %d:%" PRId64 "x%" PRId64 "\n", b.t,
+                    int(b.coin.size()), b.coin.data(), b.exch_time_ms, int(b.has_bid), b.bid_px, b.bid_sz,
+                    int(b.has_ask), b.ask_px, b.ask_sz);
+    }
     void on_schema_notice(const SchemaNotice& n) {
         std::printf("%" PRId64 " schema %s %.*s: %.*s\n", n.t, n.breaking ? "change" : "warning", int(n.where.size()),
                     n.where.data(), int(n.detail.size()), n.detail.data());
