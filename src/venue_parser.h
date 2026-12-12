@@ -35,13 +35,15 @@ namespace babo {
 // book_invalid for the affected books, since a change was missed).
 struct ParsedEvents {
     static constexpr size_t kMaxInvalid = 64;
-    enum class Kind : uint8_t { Book, Delta, Invalid, Trade, Error };
+    static constexpr size_t kMaxNotices = 64;
+    enum class Kind : uint8_t { Book, Delta, Invalid, Trade, Error, Notice };
     std::vector<std::pair<Kind, uint32_t>> seq;  // events in order; the index is into `trades` / `invalids`
     BookSnapshot book{};
     BookDelta delta{};
     std::vector<BookInvalid> invalids;
     DecodeError error{};
     std::vector<Trade> trades;
+    std::vector<SchemaNotice> notices;  // views point into the parser's own storage
     std::string delta_coin;                                  // owns the coin name delta.coin points at
     std::array<std::array<char, 32>, kMaxInvalid> invalid_coins{};  // own the names invalids[i].coin point at
     bool book_seen = false;                                  // a message carries at most one snapshot/diff
@@ -50,13 +52,31 @@ struct ParsedEvents {
         seq.reserve(1024);
         trades.reserve(1024);
         invalids.reserve(kMaxInvalid);
+        notices.reserve(kMaxNotices);
     }
 
     void clear() {
         seq.clear();
         trades.clear();
         invalids.clear();
+        notices.clear();
         book_seen = false;
+    }
+
+    // After a malformed message: drop its events but keep its schema notices
+    // (they usually explain the error).
+    void clear_keep_notices() {
+        seq.clear();
+        trades.clear();
+        invalids.clear();
+        book_seen = false;
+        for (uint32_t i = 0; i < notices.size(); ++i) seq.push_back({Kind::Notice, i});
+    }
+
+    void add_notice(const SchemaNotice& n) {
+        if (notices.size() == kMaxNotices) return;
+        seq.push_back({Kind::Notice, uint32_t(notices.size())});
+        notices.push_back(n);
     }
 
     void add_invalid(int64_t t, uint16_t conn, Venue venue, std::string_view coin, std::string_view reason) {
@@ -82,6 +102,7 @@ public:
             case ParsedEvents::Kind::Invalid: sink.on_book_invalid(p.invalids[index]); break;
             case ParsedEvents::Kind::Trade: sink.on_trade(p.trades[index]); break;
             case ParsedEvents::Kind::Error: sink.on_decode_error(p.error); break;
+            case ParsedEvents::Kind::Notice: sink.on_schema_notice(p.notices[index]); break;
             }
         }
     }

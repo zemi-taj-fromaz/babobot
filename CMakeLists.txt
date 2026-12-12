@@ -97,6 +97,10 @@ target_link_libraries(replay_bench PRIVATE babo_core)
 target_compile_options(replay_bench PRIVATE ${BABO_WARNINGS})
 
 # Prints every decoded event of a recording (to compare parser versions).
+add_executable(schema_inventory tools/schema_inventory.cpp)
+target_link_libraries(schema_inventory PRIVATE babo_core ZLIB::ZLIB)
+target_compile_options(schema_inventory PRIVATE ${BABO_WARNINGS})
+
 add_executable(decode_dump tests/decode_dump.cpp)
 target_link_libraries(decode_dump PRIVATE babo_core)
 target_compile_options(decode_dump PRIVATE ${BABO_WARNINGS})

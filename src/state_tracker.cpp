@@ -379,6 +379,25 @@ void StateTracker::on_trade(const Trade& e) {
 void StateTracker::on_decode_error(const DecodeError& e) {
     std::fprintf(out_, "%" PRId64 " conn=%u decode_error %.*s\n", now_, unsigned(e.conn), int(e.what.size()),
                  e.what.data());
+    halt("decode_error");
+}
+
+void StateTracker::on_schema_notice(const SchemaNotice& n) {
+    const char* kind = n.breaking ? "schema_change" : "schema_warning";
+    std::fprintf(out_, "%" PRId64 " conn=%u %s venue=%s where=\"%.*s\" detail=\"%.*s\"\n", now_, unsigned(n.conn), kind,
+                 venue_name(n.venue), int(n.where.size()), n.where.data(), int(n.detail.size()), n.detail.data());
+    // Also on stderr, so it shows up live even when stdout goes to a file.
+    std::fprintf(stderr, "ALERT %s venue=%s where=\"%.*s\" detail=\"%.*s\": update the parser\n", kind,
+                 venue_name(n.venue), int(n.where.size()), n.where.data(), int(n.detail.size()), n.detail.data());
+    if (n.breaking) halt("schema_change");
+}
+
+void StateTracker::halt(std::string_view reason) {
+    if (halted_) return;
+    halted_ = true;
+    std::fprintf(out_, "%" PRId64 " trading_halted reason=%.*s (cancelling all orders, placing none until restart)\n",
+                 now_, int(reason.size()), reason.data());
+    std::fprintf(stderr, "ALERT trading_halted reason=%.*s\n", int(reason.size()), reason.data());
 }
 
 // ---- fingerprint ------------------------------------------------------------------
@@ -388,6 +407,7 @@ uint64_t StateTracker::digest() const {
     h.u64(uint64_t(now_));
     h.u64(uint64_t(cfg_.policy));
     h.u64(session_id_);
+    if (halted_) h.u64(0x4a17);  // only when set: digests of unhalted runs stay as they were
     h.u64(conns_.size());
     for (const auto& [id, c] : conns_) {
         h.u64(id);

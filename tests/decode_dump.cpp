@@ -44,6 +44,10 @@ struct DumpSink {
     void on_decode_error(const DecodeError& e) {
         std::printf("%" PRId64 " error %.*s\n", e.t, int(e.what.size()), e.what.data());
     }
+    void on_schema_notice(const SchemaNotice& n) {
+        std::printf("%" PRId64 " schema %s %.*s: %.*s\n", n.t, n.breaking ? "change" : "warning", int(n.where.size()),
+                    n.where.data(), int(n.detail.size()), n.detail.data());
+    }
 };
 
 }  // namespace

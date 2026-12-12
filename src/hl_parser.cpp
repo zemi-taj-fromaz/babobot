@@ -82,6 +82,40 @@ struct HlParser::Impl {
         out.book_seen = true;
     }
 
+    // ---- schema monitoring ----------------------------------------------
+    // Anything the parser was not written for is reported as a SchemaNotice,
+    // once per distinct (where, detail) pair per run. The names are copied
+    // here, so the notices stay valid however the message buffer changes.
+    struct Seen {
+        char where[24];
+        char detail[48];
+        uint8_t where_len, detail_len;
+    };
+    std::array<Seen, ParsedEvents::kMaxNotices> seen{};
+    size_t seen_n = 0;
+
+    void note(const Record& rec, std::string_view where, std::string_view detail, bool breaking) {
+        for (size_t i = 0; i < seen_n; ++i) {
+            if (std::string_view(seen[i].where, seen[i].where_len) == where &&
+                std::string_view(seen[i].detail, seen[i].detail_len) == detail) {
+                return;  // already reported
+            }
+        }
+        if (seen_n == seen.size()) return;
+        Seen& e = seen[seen_n++];
+        e.where_len = uint8_t(std::min(where.size(), sizeof e.where));
+        e.detail_len = uint8_t(std::min(detail.size(), sizeof e.detail));
+        std::memcpy(e.where, where.data(), e.where_len);
+        std::memcpy(e.detail, detail.data(), e.detail_len);
+        out.add_notice({rec.t, rec.conn, Venue::Hyperliquid, std::string_view(e.where, e.where_len),
+                        std::string_view(e.detail, e.detail_len), breaking});
+    }
+    // A field the parser doesn't know, in an object it does know.
+    void unknown_field(const Record& rec, JsonCursor& c, std::string_view where, std::string_view key) {
+        note(rec, where, key, /*breaking=*/true);
+        c.skip_value();
+    }
+
     // The coin of the book data in the current message, once known (for
     // invalidating the right book if the message turns out malformed).
     std::string_view book_coin;
@@ -130,7 +164,7 @@ struct HlParser::Impl {
                     c.skip_value();
                 }
             } else {
-                c.skip_value();
+                unknown_field(rec, c, "message", key);
             }
         });
         c.finish();
@@ -154,15 +188,25 @@ struct HlParser::Impl {
                 if (key == "s") {
                     snapshot(rec, c);
                 } else if (key == "c") {
-                    diff(rec, c.string());
+                    // base64(raw deflate(diff JSON)): the usual form
+                    JsonCursor inner(decompress(c.string()));
+                    diff(rec, inner);
+                    inner.finish();
+                } else if (key == "u") {
+                    // The same diff uncompressed. Seen when compression wouldn't
+                    // make it smaller (1 in ~1,900 diffs, a 2-level diff).
+                    diff(rec, c);
                 } else {
-                    c.skip_value();
+                    unknown_field(rec, c, "l2 data", key);
                 }
             });
         } else if (channel == "trades") {
             trades(rec, c);
+        } else if (channel == "subscriptionResponse" || channel == "pong") {
+            c.skip_value();  // expected, no market state
         } else {
-            c.skip_value();  // subscriptionResponse, pong, ...: no market state
+            note(rec, "channel", channel, /*breaking=*/true);  // e.g. "error" from the exchange
+            c.skip_value();
         }
     }
 
@@ -202,7 +246,7 @@ struct HlParser::Impl {
                                 l.orders = uint32_t(c.uint64());
                                 have_n = true;
                             } else {
-                                c.skip_value();
+                                unknown_field(rec, c, "l2 snapshot level", k);
                             }
                         });
                         if (!have_px || !have_sz || !have_n) throw ScanError{"book level without px, sz or n"};
@@ -211,7 +255,7 @@ struct HlParser::Impl {
                     });
                 });
             } else {
-                c.skip_value();
+                unknown_field(rec, c, "l2 snapshot", key);
             }
         });
         if (!have_coin || !have_time || !have_levels) throw ScanError{"snapshot without coin, time or levels"};
@@ -234,9 +278,10 @@ struct HlParser::Impl {
     }
 
     // ---- l2 {"c": base64(raw deflate(JSON))} --------------------------------
-    void diff(const Record& rec, std::string_view b64) {
+    // Reads one diff object at the cursor (either the decompressed document
+    // or the "u" value inside the message).
+    void diff(const Record& rec, JsonCursor& c) {
         begin_book();
-        JsonCursor c(decompress(b64));
 
         // Read everything first (keys may come in any order), apply after.
         std::string_view coin;
@@ -269,7 +314,7 @@ struct HlParser::Impl {
                                 ch.sz = decimal(c);
                                 have_s = true;
                             } else {
-                                c.skip_value();
+                                unknown_field(rec, c, "l2 diff level", k);
                             }
                         });
                         if (!have_p || !have_s) throw ScanError{"diff level without p or s"};
@@ -288,10 +333,9 @@ struct HlParser::Impl {
                     });
                 });
             } else {
-                c.skip_value();
+                unknown_field(rec, c, "l2 diff", key);
             }
         });
-        c.finish();
         if (!have_coin || !have_time || !have_sets || !have_removed) throw ScanError{"diff without c, t, l or r"};
 
         Ladder* lad = find_ladder(rec.conn, coin);
@@ -450,6 +494,7 @@ struct HlParser::Impl {
                 return;
             }
             c.seek(start);
+            const size_t notices_before = out.notices.size();
             t = Trade{};
             t.t = rec.t;
             t.conn = rec.conn;
@@ -481,11 +526,17 @@ struct HlParser::Impl {
                 } else if (key == "tid") {
                     t.trade_id = int64_t(c.uint64());
                     have |= 32;
+                } else if (key == "hash" || key == "users") {
+                    c.skip_value();  // known, not needed
                 } else {
-                    c.skip_value();  // hash, users, ...
+                    unknown_field(rec, c, "trade", key);
                 }
             });
             if (have != 63) throw ScanError{"trade without coin, side, px, sz, time or tid"};
+            if (out.notices.size() == notices_before) {
+                // Every field known, only not in the expected order: read correctly, just slower.
+                note(rec, "trade", "field order differs from the expected layout", /*breaking=*/false);
+            }
             out.seq.push_back({ParsedEvents::Kind::Trade, uint32_t(out.trades.size())});
             out.trades.push_back(t);
         });
@@ -506,9 +557,10 @@ const ParsedEvents& HlParser::parse_message(const Record& rec) {
     try {
         impl_->message(rec);
     } catch (const ScanError& e) {
-        // All or nothing: drop whatever this message produced before the error.
+        // All or nothing: drop whatever this message produced before the error
+        // (its schema notices stay: they usually explain it).
         const bool had_book_data = out.book_seen;
-        out.clear();
+        out.clear_keep_notices();
         if (had_book_data) impl_->invalidate_after_error(rec);
         out.error = {rec.t, rec.conn, e.what};
         out.seq.push_back({ParsedEvents::Kind::Error, 0});

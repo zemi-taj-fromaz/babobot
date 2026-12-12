@@ -188,6 +188,12 @@ public:
     // order counts as resting (dry-once).
     bool acks_expected() const { return cfg_.policy != Policy::DryOnce; }
 
+    // Trading halted: the venue's messages no longer match what the parser
+    // was written for (unknown field or channel, a decode error). The state
+    // machine then wants no orders at all, so the order manager cancels every
+    // resting order and places nothing. Stays halted until a restart.
+    bool halted() const { return halted_; }
+
     // Fingerprint of the entire state (books, connections, orders, position).
     uint64_t digest() const;
 
@@ -200,8 +206,10 @@ public:
     void on_book_invalid(const BookInvalid& e);
     void on_trade(const Trade& e);
     void on_decode_error(const DecodeError& e);
+    void on_schema_notice(const SchemaNotice& n);
 
 private:
+    void halt(std::string_view reason);
 
     // Our own records
     void on_session_start(std::string_view payload);
@@ -219,6 +227,7 @@ private:
     Decoder decoder_;
     int64_t now_ = 0;
     SessionConfig cfg_;
+    bool halted_ = false;
     uint64_t session_id_ = 0;  // cloid high half: t of the session_start record
     uint64_t next_cloid_ = 1;
 

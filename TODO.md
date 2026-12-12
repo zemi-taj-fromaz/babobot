@@ -83,6 +83,19 @@ refer to the "How to HFT" guide.
       passes): no difference within noise (ws_in update mean ~1.95 us before
       and after; a virtual call is a few ns next to base64 + zlib + JSON).
       Kept for type safety (the concept is checked at compile time).
+- [x] Schema monitoring: unknown fields/channels -> `schema_change` (breaking,
+      halts trading: strategy wants nothing, order manager cancels all, until
+      restart); different trade field order -> `schema_warning`. Decode errors
+      halt too. ALERT lines on stderr. Reported once per distinct change.
+- [x] Uncompressed l2 diff under `u`: documented by HL ("u: uncompressed
+      diff"); sent when compression wouldn't shrink it (the one seen: 113 B raw
+      vs 116 B compressed; all 1,856 `c` diffs are smaller compressed). Now
+      parsed like `c`.
+- [x] `schema_inventory` tool (tools/): every key path in a recording with
+      counts, presence, types, values; unpack hook for HL's `c`. Run it on new
+      recordings / before writing a new venue's parser.
+- [ ] Measure the `bbo` subscription against our `l2` diffs: per-block BBO vs
+      ~2/s diffs. Same top-of-book change, which arrives first and by how much?
 - [x] Measured hot-path allocations (`babobot_allocs`, `replay_bench`, via a
       counting operator new + OpenSSL's CRYPTO_set_mem_functions): the state
       machine thread makes 0 allocations in steady state (book on fixed arrays,

@@ -14,9 +14,10 @@ const std::vector<Action>& StateMachine::update(const Record& rec) {
     if (rec.type == EventType::SessionStart) strategy_ = make_strategy(tracker_.config());
     if (rec.type == EventType::SessionEnd || !strategy_) return decided_;  // nothing to decide
 
-    // 2. Strategy: what do we want?
+    // 2. Strategy: what do we want? Halted: nothing (the order manager then
+    // cancels every resting order and places none).
     wanted_.clear();
-    strategy_->desired(tracker_, wanted_);
+    if (!tracker_.halted()) strategy_->desired(tracker_, wanted_);
 
     // 3. Order manager: what has to happen to get there?
     intents_.clear();

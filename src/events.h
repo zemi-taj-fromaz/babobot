@@ -98,19 +98,34 @@ struct DecodeError {
     std::string_view what;
 };
 
+// The venue's messages no longer match the schema the parser was written
+// for: an unknown field or channel (breaking: trading halts, the parser needs
+// a look), or only a different field order (not breaking: the message was
+// still read correctly). Each distinct change is reported once per run.
+struct SchemaNotice {
+    int64_t t;
+    uint16_t conn;
+    Venue venue;
+    std::string_view where;   // e.g. "trade", "l2 snapshot", "channel"
+    std::string_view detail;  // e.g. the unknown field's name
+    bool breaking;
+};
+
 // What a consumer of these events must provide. A compile-time contract (a
 // C++20 concept), not a virtual interface: the decoder and the parsers are
 // templates over the sink type, so every event is a direct call the compiler
 // can inline (no vtable lookup per book update or trade).
 template <typename S>
 concept EventSink = requires(S& s, const ConnEvent& c, const BookSnapshot& b, const BookDelta& d,
-                             const BookInvalid& i, const Trade& t, const DecodeError& e) {
+                             const BookInvalid& i, const Trade& t, const DecodeError& e,
+                             const SchemaNotice& n) {
     s.on_conn(c);
     s.on_book(b);
     s.on_book_delta(d);
     s.on_book_invalid(i);
     s.on_trade(t);
     s.on_decode_error(e);
+    s.on_schema_notice(n);
 };
 
 }  // namespace babo

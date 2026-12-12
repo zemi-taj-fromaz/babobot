@@ -79,6 +79,7 @@ public:
         trade_ns.push_back(e.t - e.exch_time_ms * 1'000'000);
     }
     void on_decode_error(const DecodeError&) {}
+    void on_schema_notice(const SchemaNotice&) {}
 
 private:
     std::map<uint16_t, int64_t> open_at_;  // conn -> when its WebSocket opened (local time)
