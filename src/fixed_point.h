@@ -28,4 +28,12 @@ bool parse_fixed(std::string_view s, int64_t& out);
 // 8 decimals -> "48076.5".
 std::string format_fixed(int64_t value, int decimals = kDecimals);
 
+// The same without heap allocation, for hot print paths:
+//   std::printf("%s", fx(px).c_str());   (the temporary lives until the ';')
+struct FixedText {
+    char buf[32];
+    const char* c_str() const { return buf; }
+};
+FixedText fx(int64_t value, int decimals = kDecimals);
+
 }  // namespace babo

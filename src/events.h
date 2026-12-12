@@ -4,11 +4,12 @@
 // messages into these; the state machine only ever sees these types and
 // never knows which wire format they came from.
 //
-// String views and spans inside an event are only valid during the
-// EventSink call that receives it.
+// String views and spans inside an event are only valid during the sink
+// call that receives it.
 
 #include "fixed_point.h"
 
+#include <concepts>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -97,15 +98,19 @@ struct DecodeError {
     std::string_view what;
 };
 
-class EventSink {
-public:
-    virtual ~EventSink() = default;
-    virtual void on_conn(const ConnEvent& e) = 0;
-    virtual void on_book(const BookSnapshot& e) = 0;
-    virtual void on_book_delta(const BookDelta& e) = 0;
-    virtual void on_book_invalid(const BookInvalid& e) = 0;
-    virtual void on_trade(const Trade& e) = 0;
-    virtual void on_decode_error(const DecodeError& e) = 0;
+// What a consumer of these events must provide. A compile-time contract (a
+// C++20 concept), not a virtual interface: the decoder and the parsers are
+// templates over the sink type, so every event is a direct call the compiler
+// can inline (no vtable lookup per book update or trade).
+template <typename S>
+concept EventSink = requires(S& s, const ConnEvent& c, const BookSnapshot& b, const BookDelta& d,
+                             const BookInvalid& i, const Trade& t, const DecodeError& e) {
+    s.on_conn(c);
+    s.on_book(b);
+    s.on_book_delta(d);
+    s.on_book_invalid(i);
+    s.on_trade(t);
+    s.on_decode_error(e);
 };
 
 }  // namespace babo

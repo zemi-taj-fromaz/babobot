@@ -5,7 +5,7 @@
 // This class never touches a socket. The caller:
 //   1. feeds ciphertext received from the network with feed()
 //   2. drives the handshake / reads plaintext / writes plaintext
-//   3. takes the ciphertext OpenSSL produced with drain_out() and sends it
+//   3. takes the ciphertext OpenSSL produced with drain_into() and sends it
 // so the event loop stays in full control of when bytes are read and written.
 
 #include <openssl/ssl.h>
@@ -36,7 +36,8 @@ public:
     bool read(std::string& out);
     bool write(std::string_view plain);
 
-    std::string drain_out();
+    // Appends the ciphertext OpenSSL produced to `out` (no temporary string).
+    void drain_into(std::string& out);
 
     std::string version() const;
     std::string cipher() const;

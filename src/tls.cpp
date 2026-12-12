@@ -71,12 +71,10 @@ bool TlsClient::write(std::string_view plain) {
     return true;
 }
 
-std::string TlsClient::drain_out() {
-    std::string s;
+void TlsClient::drain_into(std::string& out) {
     char buf[16384];
     int n;
-    while ((n = BIO_read(wbio_, buf, sizeof buf)) > 0) s.append(buf, size_t(n));
-    return s;
+    while ((n = BIO_read(wbio_, buf, sizeof buf)) > 0) out.append(buf, size_t(n));
 }
 
 std::string TlsClient::version() const { return SSL_get_version(ssl_); }

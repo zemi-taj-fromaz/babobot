@@ -45,6 +45,10 @@
 #include "thread_util.h"
 #include "tls.h"
 
+#ifdef BABO_COUNT_ALLOCS
+#include "alloc_counter.h"
+#endif
+
 #include <pthread.h>
 #include <sys/stat.h>
 
@@ -67,6 +71,16 @@ namespace {
 constexpr int64_t kSecond = 1'000'000'000;
 
 volatile std::sig_atomic_t g_stop = 0;
+
+// Steady-state heap allocation counts (babobot_allocs only): each thread
+// takes a baseline once 10 timer ticks (~10 s) have gone by, and reports the
+// difference at exit.
+struct AllocWindow {
+    uint64_t base = 0, end = 0, records = 0;
+    bool started = false;
+};
+[[maybe_unused]] AllocWindow g_net_allocs, g_sm_allocs;
+[[maybe_unused]] constexpr int kAllocWarmupTicks = 10;
 void on_signal(int) { g_stop = 1; }
 
 struct ReadStats {
@@ -84,11 +98,23 @@ ReadStats run_state_machine(EventTailer& events, ActionQueue* actions) {
     try {
         StateMachine sm(stdout);
         Record rec;
+        [[maybe_unused]] int timer_records = 0;
         while (events.next(rec)) {
             for (const Action& a : sm.update(rec)) {
                 if (actions) actions->append(a);
             }
+#ifdef BABO_COUNT_ALLOCS
+            if (rec.type == EventType::Timer && ++timer_records == kAllocWarmupTicks) {
+                g_sm_allocs.base = thread_allocations();
+                g_sm_allocs.started = true;
+                if (std::getenv("BABO_ALLOC_TRACE")) trace_next_allocations(std::atoi(std::getenv("BABO_ALLOC_TRACE")));
+            }
+            if (g_sm_allocs.started) ++g_sm_allocs.records;
+#endif
         }
+#ifdef BABO_COUNT_ALLOCS
+        g_sm_allocs.end = thread_allocations();
+#endif
         std::fflush(stdout);
         stats.records = events.records_read();
         stats.bytes = events.bytes_read();
@@ -189,6 +215,9 @@ private:
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef BABO_COUNT_ALLOCS
+    count_openssl_allocations();  // before OpenSSL allocates anything
+#endif
     std::string log_path;
     std::string replay_path;
     std::string policy = "none";
@@ -309,7 +338,9 @@ int main(int argc, char** argv) {
     reactor.on_each_pass([&] {
         Action a;
         while (actions.next(a)) {
-            log.append(EventType::ActionOut, 0, format_action(a));  // logged BEFORE sending
+            ActionText text;  // on the stack: no heap allocation per action
+            format_action(a, text);
+            log.append(EventType::ActionOut, 0, text.view());  // logged BEFORE sending
             // TODO(step 5): sign the order and send it to the exchange.
         }
     });
@@ -328,14 +359,25 @@ int main(int argc, char** argv) {
     //   - a logged timer record, so the state machine can act when the market
     //     is quiet (timeouts, stale orders) without ever reading the clock
     //   - each feed's housekeeping: ping, stale data, timeouts, reconnect
-    reactor.add_timer(kSecond, /*repeat=*/true, [&log, &feeds] {
+    [[maybe_unused]] int ticks = 0;
+    reactor.add_timer(kSecond, /*repeat=*/true, [&] {
         log.append(EventType::Timer, 0);
+#ifdef BABO_COUNT_ALLOCS
+        if (++ticks == kAllocWarmupTicks) {
+            g_net_allocs.base = thread_allocations();
+            g_net_allocs.started = true;
+            if (std::getenv("BABO_ALLOC_TRACE")) trace_next_allocations(std::atoi(std::getenv("BABO_ALLOC_TRACE")));
+        }
+#endif
         for (auto& f : feeds) f->tick();
     });
 
     // The whole networking loop.
     while (!g_stop) reactor.run_once(spin ? 0 : -1);
 
+#ifdef BABO_COUNT_ALLOCS
+    g_net_allocs.end = thread_allocations();  // before shutdown: only steady-state running counts
+#endif
     for (auto& f : feeds) f->shutdown("shutdown");
     log.append(EventType::SessionEnd, 0);
     log.close();  // after the last append: the state machine finishes reading, then stops
@@ -343,6 +385,13 @@ int main(int argc, char** argv) {
     resolver.reset();  // joins the resolver thread
     SSL_CTX_free(ctx);
     warn_incomplete_tail(sm_stats);
+#ifdef BABO_COUNT_ALLOCS
+    if (g_net_allocs.started) {
+        std::fprintf(stderr, "heap allocations after %d s warm-up: networking thread %llu, state machine thread %llu (over %llu records)\n",
+                     kAllocWarmupTicks, (unsigned long long)(g_net_allocs.end - g_net_allocs.base),
+                     (unsigned long long)(g_sm_allocs.end - g_sm_allocs.base), (unsigned long long)g_sm_allocs.records);
+    }
+#endif
     std::fprintf(stderr, "stopped, log: %s\n", log_path.c_str());
     return 0;
 }

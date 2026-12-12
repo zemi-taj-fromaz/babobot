@@ -1,239 +1,494 @@
 #include "hl_parser.h"
 
+#include "json_scan.h"
+
 #include <openssl/evp.h>
-#include <simdjson.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <functional>
-#include <map>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace babo {
 
-static_assert(kPayloadPadding >= simdjson::SIMDJSON_PADDING);
-
 namespace {
-namespace od = simdjson::ondemand;
 
-constexpr size_t kMaxLevels = 20;                     // per side, Hyperliquid's book depth
-constexpr size_t kMaxInflated = 16u * 1024 * 1024;   // sanity limit for one diff
+constexpr size_t kMaxLevels = 20;                   // per side, Hyperliquid's book depth (diffs beyond it: invalid)
+constexpr size_t kLadderCap = 64;                   // fixed room per side in a ladder
+constexpr size_t kMaxCoin = 31;                     // longest coin name we keep for a ladder
+constexpr size_t kMaxInflated = 16u * 1024 * 1024;  // sanity limit for one diff
 
-struct BadField {
-    const char* what;
-};
-
-int64_t fixed_field(od::object& o, std::string_view key) {
-    std::string_view s = o[key].get_string();
-    int64_t v;
-    if (!parse_fixed(s, v)) throw BadField{"bad decimal number"};
+Px decimal(JsonCursor& c) {
+    Px v;
+    if (!parse_fixed(c.string(), v)) throw ScanError{"bad decimal number"};
     return v;
 }
+
+// Prices of the current ladder for one (connection, coin): [0] bids
+// best-first, [1] asks best-first. Needed to turn a diff's positions into
+// prices. Fixed arrays: updating a ladder never allocates.
+struct Ladder {
+    uint16_t conn = 0;
+    char coin[kMaxCoin + 1] = {};
+    uint8_t coin_len = 0;
+    std::array<std::array<Px, kLadderCap>, 2> px{};
+    std::array<uint8_t, 2> n{};
+
+    std::string_view coin_view() const { return std::string_view(coin, coin_len); }
+};
 
 }  // namespace
 
 struct HlParser::Impl {
-    od::parser parser;        // outer message
-    od::parser diff_parser;   // decompressed diff (outer document still in use)
+    ParsedEvents out;  // what the current message produced
 
     // Reused buffers: no allocation per message once warmed up.
     std::vector<BookLevel> bids, asks;
-    std::vector<BookChange> changes;
+    std::vector<BookChange> changes, sets;
+    std::array<std::array<bool, kLadderCap>, 2> removed{};
     std::vector<unsigned char> compressed;
     std::vector<char> inflated;
     z_stream zs{};
 
-    // Prices of the current ladder per (connection, coin): [0] bids best-first,
-    // [1] asks best-first. Needed to turn the diff's positions into prices.
-    using Ladder = std::array<std::vector<Px>, 2>;
-    std::map<std::pair<uint16_t, std::string>, Ladder> ladders;
+    // A handful of entries (one per coin per connection): a linear search is
+    // fast and needs no allocation; entries are added only on a snapshot.
+    std::vector<Ladder> ladders;
 
     Impl() {
         if (inflateInit2(&zs, -15) != Z_OK) throw std::runtime_error("inflateInit2 failed");  // raw deflate
+        bids.reserve(kLadderCap);
+        asks.reserve(kLadderCap);
+        changes.reserve(4 * kLadderCap);
+        sets.reserve(4 * kLadderCap);
+        compressed.reserve(64 * 1024);
+        inflated.resize(64 * 1024);
+        ladders.reserve(64);
     }
     ~Impl() { inflateEnd(&zs); }
 
-    // ---- snapshot: "l2" {"s": ...} -------------------------------------
-    void snapshot(const Record& rec, od::object data, EventSink& sink) {
-        std::string_view coin = data["coin"].get_string();
-        int64_t exch_time = data["time"].get_int64();
-
-        bids.clear();
-        asks.clear();
-        int side = 0;
-        for (auto side_value : data["levels"].get_array()) {
-            if (side > 1) throw BadField{"book has more than two sides"};
-            std::vector<BookLevel>& dst = side == 0 ? bids : asks;
-            for (auto level_value : side_value.get_array()) {
-                od::object level = level_value.get_object();
-                BookLevel l{};
-                l.px = fixed_field(level, "px");
-                l.sz = fixed_field(level, "sz");
-                l.orders = uint32_t(uint64_t(level["n"].get_uint64()));
-                dst.push_back(l);
-            }
-            ++side;
+    Ladder* find_ladder(uint16_t conn, std::string_view coin) {
+        for (Ladder& l : ladders) {
+            if (l.conn == conn && l.coin_view() == coin) return &l;
         }
-
-        Ladder& lad = ladders[{rec.conn, std::string(coin)}];
-        lad[0].clear();
-        lad[1].clear();
-        for (const auto& l : bids) lad[0].push_back(l.px);
-        for (const auto& l : asks) lad[1].push_back(l.px);
-
-        sink.on_book({rec.t, rec.conn, Venue::Hyperliquid, coin, exch_time, bids, asks});
+        return nullptr;
     }
 
-    // ---- "l2" {"c": base64(deflate(json))} ------------------------------
-    void diff(const Record& rec, std::string_view b64, EventSink& sink) {
-        std::string_view json = decompress(b64);
-        // simdjson needs padding after the input; decompress() leaves it.
-        od::document doc = diff_parser.iterate(
-            simdjson::padded_string_view(json.data(), json.size(), inflated.size()));
-        od::object d = doc.get_object();
+    void begin_book() {
+        if (out.book_seen) throw ScanError{"more than one l2 snapshot/diff in a message"};
+        out.book_seen = true;
+    }
 
-        std::string_view coin = d["c"].get_string();
-        const std::string coin_key(coin);  // coin's view dies on the next string read
-        int64_t exch_time = d["t"].get_int64();
+    // The coin of the book data in the current message, once known (for
+    // invalidating the right book if the message turns out malformed).
+    std::string_view book_coin;
+    bool book_coin_known = false;
 
-        auto it = ladders.find({rec.conn, coin_key});
-        if (it == ladders.end()) {
-            sink.on_book_invalid({rec.t, rec.conn, Venue::Hyperliquid, coin_key, "diff before any snapshot"});
+    void emit_invalid(const Record& rec, std::string_view coin, std::string_view reason) {
+        out.add_invalid(rec.t, rec.conn, Venue::Hyperliquid, coin, reason);
+    }
+
+    // A malformed message that carried book data: a change was missed, so the
+    // affected books can't be trusted until the next snapshot.
+    void invalidate_after_error(const Record& rec) {
+        constexpr std::string_view reason = "malformed l2 message";
+        for (size_t i = 0; i < ladders.size();) {
+            const bool hit = ladders[i].conn == rec.conn && (!book_coin_known || ladders[i].coin_view() == book_coin);
+            if (!hit) {
+                ++i;
+                continue;
+            }
+            emit_invalid(rec, ladders[i].coin_view(), reason);
+            ladders.erase(ladders.begin() + std::ptrdiff_t(i));
+        }
+        if (book_coin_known && !find_ladder(rec.conn, book_coin)) {
+            // No ladder (yet) for that coin: still tell the tracker, so a book it may hold is invalidated.
+            bool reported = false;
+            for (const auto& inv : out.invalids) reported = reported || inv.coin == book_coin;
+            if (!reported) emit_invalid(rec, book_coin, reason);
+        }
+    }
+
+    // ---- the outer message: {"channel": ..., "data": ...} ------------------
+    void message(const Record& rec) {
+        JsonCursor c(rec.payload);
+        std::string_view channel;
+        bool have_channel = false;
+        bool data_deferred = false;  // "data" came before "channel" (never seen in practice)
+        c.object([&](std::string_view key) {
+            if (key == "channel") {
+                channel = c.string();
+                have_channel = true;
+            } else if (key == "data") {
+                if (have_channel) {
+                    data(rec, channel, c);
+                } else {
+                    data_deferred = true;
+                    c.skip_value();
+                }
+            } else {
+                c.skip_value();
+            }
+        });
+        c.finish();
+        if (!have_channel) throw ScanError{"message without a channel"};
+        if (data_deferred) {
+            // Rare path: read "data" again now that the channel is known.
+            JsonCursor again(rec.payload);
+            again.object([&](std::string_view key) {
+                if (key == "data") {
+                    data(rec, channel, again);
+                } else {
+                    again.skip_value();
+                }
+            });
+        }
+    }
+
+    void data(const Record& rec, std::string_view channel, JsonCursor& c) {
+        if (channel == "l2") {
+            c.object([&](std::string_view key) {
+                if (key == "s") {
+                    snapshot(rec, c);
+                } else if (key == "c") {
+                    diff(rec, c.string());
+                } else {
+                    c.skip_value();
+                }
+            });
+        } else if (channel == "trades") {
+            trades(rec, c);
+        } else {
+            c.skip_value();  // subscriptionResponse, pong, ...: no market state
+        }
+    }
+
+    // ---- l2 {"s": {"coin", "time", "levels": [[bids], [asks]]}} -------------
+    void snapshot(const Record& rec, JsonCursor& c) {
+        begin_book();
+        std::string_view coin;
+        int64_t exch_time = 0;
+        bool have_coin = false, have_time = false, have_levels = false;
+        bids.clear();
+        asks.clear();
+        c.object([&](std::string_view key) {
+            if (key == "coin") {
+                coin = c.string();
+                have_coin = true;
+                book_coin = coin;
+                book_coin_known = true;
+            } else if (key == "time") {
+                exch_time = c.int64();
+                have_time = true;
+            } else if (key == "levels") {
+                have_levels = true;
+                c.array([&](size_t side) {
+                    if (side > 1) throw ScanError{"book has more than two sides"};
+                    std::vector<BookLevel>& dst = side == 0 ? bids : asks;
+                    c.array([&](size_t) {
+                        BookLevel l{};
+                        bool have_px = false, have_sz = false, have_n = false;
+                        c.object([&](std::string_view k) {
+                            if (k == "px") {
+                                l.px = decimal(c);
+                                have_px = true;
+                            } else if (k == "sz") {
+                                l.sz = decimal(c);
+                                have_sz = true;
+                            } else if (k == "n") {
+                                l.orders = uint32_t(c.uint64());
+                                have_n = true;
+                            } else {
+                                c.skip_value();
+                            }
+                        });
+                        if (!have_px || !have_sz || !have_n) throw ScanError{"book level without px, sz or n"};
+                        if (dst.size() == kLadderCap) throw ScanError{"book side too deep"};
+                        dst.push_back(l);
+                    });
+                });
+            } else {
+                c.skip_value();
+            }
+        });
+        if (!have_coin || !have_time || !have_levels) throw ScanError{"snapshot without coin, time or levels"};
+        if (coin.size() > kMaxCoin) throw ScanError{"coin name too long"};
+
+        Ladder* lad = find_ladder(rec.conn, coin);
+        if (!lad) {
+            lad = &ladders.emplace_back();  // first snapshot for this coin on this connection
+            lad->conn = rec.conn;
+            std::memcpy(lad->coin, coin.data(), coin.size());
+            lad->coin_len = uint8_t(coin.size());
+        }
+        lad->n[0] = uint8_t(bids.size());
+        lad->n[1] = uint8_t(asks.size());
+        for (size_t i = 0; i < bids.size(); ++i) lad->px[0][i] = bids[i].px;
+        for (size_t i = 0; i < asks.size(); ++i) lad->px[1][i] = asks[i].px;
+
+        out.book = {rec.t, rec.conn, Venue::Hyperliquid, coin, exch_time, bids, asks};
+        out.seq.push_back({ParsedEvents::Kind::Book, 0});
+    }
+
+    // ---- l2 {"c": base64(raw deflate(JSON))} --------------------------------
+    void diff(const Record& rec, std::string_view b64) {
+        begin_book();
+        JsonCursor c(decompress(b64));
+
+        // Read everything first (keys may come in any order), apply after.
+        std::string_view coin;
+        int64_t exch_time = 0;
+        bool have_coin = false, have_time = false, have_sets = false, have_removed = false;
+        std::array<std::array<uint32_t, kLadderCap>, 2> remove_idx;
+        std::array<size_t, 2> remove_n{0, 0};
+        sets.clear();
+        c.object([&](std::string_view key) {
+            if (key == "c") {
+                coin = c.string();
+                have_coin = true;
+                book_coin = coin;
+                book_coin_known = true;
+            } else if (key == "t") {
+                exch_time = c.int64();
+                have_time = true;
+            } else if (key == "l") {
+                have_sets = true;
+                c.array([&](size_t side) {
+                    if (side > 1) throw ScanError{"diff has more than two sides"};
+                    c.array([&](size_t) {
+                        BookChange ch{side == 0 ? Side::Buy : Side::Sell, 0, 0};
+                        bool have_p = false, have_s = false;
+                        c.object([&](std::string_view k) {
+                            if (k == "p") {
+                                ch.px = decimal(c);
+                                have_p = true;
+                            } else if (k == "s") {
+                                ch.sz = decimal(c);
+                                have_s = true;
+                            } else {
+                                c.skip_value();
+                            }
+                        });
+                        if (!have_p || !have_s) throw ScanError{"diff level without p or s"};
+                        if (sets.size() == sets.capacity()) throw ScanError{"diff sets too many levels"};
+                        sets.push_back(ch);
+                    });
+                });
+            } else if (key == "r") {
+                have_removed = true;
+                c.array([&](size_t side) {
+                    if (side > 1) throw ScanError{"diff has more than two sides"};
+                    c.array([&](size_t) {
+                        if (remove_n[side] == kLadderCap) throw ScanError{"diff removes too many levels"};
+                        const uint64_t idx = c.uint64();
+                        remove_idx[side][remove_n[side]++] = idx > 0xffffffffu ? 0xffffffffu : uint32_t(idx);
+                    });
+                });
+            } else {
+                c.skip_value();
+            }
+        });
+        c.finish();
+        if (!have_coin || !have_time || !have_sets || !have_removed) throw ScanError{"diff without c, t, l or r"};
+
+        Ladder* lad = find_ladder(rec.conn, coin);
+        if (!lad) {
+            emit_invalid(rec, coin, "diff before any snapshot");
             return;
         }
-        Ladder& lad = it->second;
 
         // "r": positions to remove, per side.
-        std::vector<bool> removed[2] = {std::vector<bool>(lad[0].size()), std::vector<bool>(lad[1].size())};
-        int side = 0;
-        for (auto side_value : d["r"].get_array()) {
-            if (side > 1) throw BadField{"diff has more than two sides"};
-            for (auto idx_value : side_value.get_array()) {
-                uint64_t idx = idx_value.get_uint64();
-                if (idx >= removed[side].size()) {
-                    invalidate(rec, it, coin_key, sink, "diff removes a position we don't have");
+        for (int s = 0; s < 2; ++s) {
+            std::fill_n(removed[s].begin(), lad->n[s], false);
+            for (size_t k = 0; k < remove_n[s]; ++k) {
+                if (remove_idx[s][k] >= lad->n[s]) {
+                    invalidate(rec, lad, "diff removes a position we don't have");
                     return;
                 }
-                removed[side][idx] = true;
+                removed[s][remove_idx[s][k]] = true;
             }
-            ++side;
         }
 
+        // Removals first (every removed price that isn't set again), then the sets.
         changes.clear();
-        // Removals first: every removed price that isn't set again below.
-        // "l" is read into `sets` first so we can tell those apart.
-        std::vector<BookChange> sets;
-        side = 0;
-        for (auto side_value : d["l"].get_array()) {
-            if (side > 1) throw BadField{"diff has more than two sides"};
-            for (auto level_value : side_value.get_array()) {
-                od::object level = level_value.get_object();
-                Px px = fixed_field(level, "p");
-                Qty sz = fixed_field(level, "s");
-                sets.push_back({side == 0 ? Side::Buy : Side::Sell, px, sz});
-            }
-            ++side;
-        }
-
         for (int s = 0; s < 2; ++s) {
             const Side book_side = s == 0 ? Side::Buy : Side::Sell;
-            std::vector<Px> next;
-            next.reserve(kMaxLevels);
-            for (size_t i = 0; i < lad[s].size(); ++i) {
-                Px px = lad[s][i];
+            std::array<Px, kLadderCap> next;
+            size_t n = 0;
+            for (size_t i = 0; i < lad->n[s]; ++i) {
+                const Px px = lad->px[s][i];
                 if (!removed[s][i]) {
-                    next.push_back(px);
+                    next[n++] = px;
                     continue;
                 }
-                bool set_again = std::any_of(sets.begin(), sets.end(),
-                                             [&](const BookChange& c) { return c.side == book_side && c.px == px; });
+                const bool set_again = std::any_of(sets.begin(), sets.end(),
+                                                   [&](const BookChange& ch) { return ch.side == book_side && ch.px == px; });
                 if (!set_again) changes.push_back({book_side, px, 0});
             }
-            for (const auto& c : sets) {
-                if (c.side == book_side && std::find(next.begin(), next.end(), c.px) == next.end()) {
-                    next.push_back(c.px);
+            for (const auto& ch : sets) {
+                if (ch.side != book_side || std::find(next.begin(), next.begin() + n, ch.px) != next.begin() + n) {
+                    continue;
                 }
+                if (n == kLadderCap) {
+                    invalidate(rec, lad, "diff leaves more than 20 levels");
+                    return;
+                }
+                next[n++] = ch.px;
             }
             if (s == 0) {
-                std::sort(next.begin(), next.end(), std::greater<>());  // bids: best = highest
+                std::sort(next.begin(), next.begin() + n, std::greater<>());  // bids: best = highest
             } else {
-                std::sort(next.begin(), next.end());  // asks: best = lowest
+                std::sort(next.begin(), next.begin() + n);  // asks: best = lowest
             }
-            if (next.size() > kMaxLevels) {
-                invalidate(rec, it, coin_key, sink, "diff leaves more than 20 levels");
+            if (n > kMaxLevels) {
+                invalidate(rec, lad, "diff leaves more than 20 levels");
                 return;
             }
-            lad[s] = std::move(next);
+            std::copy_n(next.begin(), n, lad->px[s].begin());
+            lad->n[s] = uint8_t(n);
         }
         changes.insert(changes.end(), sets.begin(), sets.end());
 
-        sink.on_book_delta({rec.t, rec.conn, Venue::Hyperliquid, coin_key, exch_time, changes});
+        out.delta_coin.assign(coin.data(), coin.size());
+        out.delta = {rec.t, rec.conn, Venue::Hyperliquid, out.delta_coin, exch_time, changes};
+        out.seq.push_back({ParsedEvents::Kind::Delta, 0});
     }
 
-    void invalidate(const Record& rec, std::map<std::pair<uint16_t, std::string>, Ladder>::iterator it,
-                    const std::string& coin, EventSink& sink, std::string_view reason) {
-        ladders.erase(it);  // ignore further diffs until a new snapshot
-        sink.on_book_invalid({rec.t, rec.conn, Venue::Hyperliquid, coin, reason});
+    void invalidate(const Record& rec, Ladder* lad, std::string_view reason) {
+        char coin[kMaxCoin + 1];
+        const size_t len = lad->coin_len;
+        std::memcpy(coin, lad->coin, len);
+        ladders.erase(ladders.begin() + (lad - ladders.data()));  // ignore further diffs until a new snapshot
+        emit_invalid(rec, std::string_view(coin, len), reason);
     }
 
-    // base64 -> raw deflate -> JSON in `inflated`, followed by padding.
+    // base64 -> raw deflate -> JSON text in `inflated` (reused buffers).
     std::string_view decompress(std::string_view b64) {
-        compressed.resize(b64.size() / 4 * 3 + 3);
+        const size_t need = b64.size() / 4 * 3 + 3;
+        if (compressed.size() < need) compressed.resize(need);  // grows to the largest diff seen, then stays
         int n = EVP_DecodeBlock(compressed.data(), reinterpret_cast<const unsigned char*>(b64.data()),
                                 int(b64.size()));
-        if (n < 0) throw BadField{"bad base64 in l2 diff"};
+        if (n < 0) throw ScanError{"bad base64 in l2 diff"};
         // EVP_DecodeBlock counts '=' padding as decoded zero bytes; drop them.
         if (!b64.empty() && b64.back() == '=') --n;
         if (b64.size() > 1 && b64[b64.size() - 2] == '=') --n;
 
-        if (inflated.size() < 4096) inflated.resize(4096);
         inflateReset(&zs);
         zs.next_in = compressed.data();
         zs.avail_in = uInt(n);
         size_t used = 0;
         for (;;) {
-            if (inflated.size() - used <= kPayloadPadding) {
-                if (inflated.size() >= kMaxInflated) throw BadField{"l2 diff too large"};
-                inflated.resize(inflated.size() * 2);
+            if (inflated.size() == used) {
+                if (inflated.size() >= kMaxInflated) throw ScanError{"l2 diff too large"};
+                inflated.resize(inflated.size() * 2);  // only for a diff larger than any before
             }
             zs.next_out = reinterpret_cast<Bytef*>(inflated.data() + used);
-            zs.avail_out = uInt(inflated.size() - used - kPayloadPadding);
-            int ret = inflate(&zs, Z_NO_FLUSH);
-            used = inflated.size() - kPayloadPadding - zs.avail_out;
+            zs.avail_out = uInt(inflated.size() - used);
+            const int ret = inflate(&zs, Z_NO_FLUSH);
+            used = inflated.size() - zs.avail_out;
             if (ret == Z_STREAM_END) break;
             if (ret == Z_OK && zs.avail_out == 0) continue;  // need more room
-            throw BadField{"corrupt deflate data in l2 diff"};
+            throw ScanError{"corrupt deflate data in l2 diff"};
         }
         return std::string_view(inflated.data(), used);
     }
 
-    // ---- trades ----------------------------------------------------------
-    void trades(const Record& rec, od::array data, EventSink& sink) {
-        for (auto trade_value : data) {
-            od::object o = trade_value.get_object();
+    // ---- trades: [{"coin","side","px","sz","time","tid",...}, ...] ---------
+    // Fast path: the exact layout Hyperliquid sends today,
+    //   {"coin":"…","side":"…","px":"…","sz":"…","time":N,"hash":"…","tid":N,"users":[…]}
+    // matched byte for byte with no key reading. Returns false (having
+    // consumed nothing that matters) if anything differs; the caller then
+    // seeks back and uses the general path.
+    bool trade_fast(JsonCursor& c, Trade& t) {
+        Px px, sz;
+        if (!c.literal_if(R"({"coin":")")) return false;
+        t.coin = c.string_rest();
+        if (!c.literal_if(R"(,"side":")")) return false;
+        const std::string_view side = c.string_rest();
+        if (side == "B") {
+            t.aggressor = Side::Buy;
+        } else if (side == "A") {
+            t.aggressor = Side::Sell;
+        } else {
+            return false;  // the general path reports it
+        }
+        if (!c.literal_if(R"(,"px":")") || !parse_fixed(c.string_rest(), px)) return false;
+        if (!c.literal_if(R"(,"sz":")") || !parse_fixed(c.string_rest(), sz)) return false;
+        if (!c.literal_if(R"(,"time":)")) return false;
+        t.exch_time_ms = c.int64();
+        if (!c.literal_if(R"(,"hash":)")) return false;
+        c.skip_value();
+        if (!c.literal_if(R"(,"tid":)")) return false;
+        t.trade_id = int64_t(c.uint64());
+        if (!c.literal_if(R"(,"users":)")) return false;
+        c.skip_value();
+        if (!c.literal_if("}")) return false;
+        t.px = px;
+        t.sz = sz;
+        return true;
+    }
+
+    void trades(const Record& rec, JsonCursor& c) {
+        c.array([&](size_t) {
             Trade t{};
             t.t = rec.t;
             t.conn = rec.conn;
             t.venue = Venue::Hyperliquid;
-            t.coin = o["coin"].get_string();
-            std::string_view side = o["side"].get_string();
-            if (side == "B") {
-                t.aggressor = Side::Buy;
-            } else if (side == "A") {
-                t.aggressor = Side::Sell;
-            } else {
-                throw BadField{"unknown trade side"};
+            const char* start = c.pos();
+            bool fast = false;
+            try {
+                fast = trade_fast(c, t);
+            } catch (const ScanError&) {
+                fast = false;  // let the general path decide and report
             }
-            t.px = fixed_field(o, "px");
-            t.sz = fixed_field(o, "sz");
-            t.exch_time_ms = o["time"].get_int64();
-            t.trade_id = int64_t(uint64_t(o["tid"].get_uint64()));
-            sink.on_trade(t);
-        }
+            if (fast) {
+                out.seq.push_back({ParsedEvents::Kind::Trade, uint32_t(out.trades.size())});
+                out.trades.push_back(t);
+                return;
+            }
+            c.seek(start);
+            t = Trade{};
+            t.t = rec.t;
+            t.conn = rec.conn;
+            t.venue = Venue::Hyperliquid;
+            unsigned have = 0;
+            c.object([&](std::string_view key) {
+                if (key == "coin") {
+                    t.coin = c.string();
+                    have |= 1;
+                } else if (key == "side") {
+                    const std::string_view side = c.string();
+                    if (side == "B") {
+                        t.aggressor = Side::Buy;
+                    } else if (side == "A") {
+                        t.aggressor = Side::Sell;
+                    } else {
+                        throw ScanError{"unknown trade side"};
+                    }
+                    have |= 2;
+                } else if (key == "px") {
+                    t.px = decimal(c);
+                    have |= 4;
+                } else if (key == "sz") {
+                    t.sz = decimal(c);
+                    have |= 8;
+                } else if (key == "time") {
+                    t.exch_time_ms = c.int64();
+                    have |= 16;
+                } else if (key == "tid") {
+                    t.trade_id = int64_t(c.uint64());
+                    have |= 32;
+                } else {
+                    c.skip_value();  // hash, users, ...
+                }
+            });
+            if (have != 63) throw ScanError{"trade without coin, side, px, sz, time or tid"};
+            out.seq.push_back({ParsedEvents::Kind::Trade, uint32_t(out.trades.size())});
+            out.trades.push_back(t);
+        });
     }
 };
 
@@ -241,37 +496,24 @@ HlParser::HlParser() : impl_(std::make_unique<Impl>()) {}
 HlParser::~HlParser() = default;
 
 void HlParser::drop_connection(uint16_t conn) {
-    std::erase_if(impl_->ladders, [conn](const auto& entry) { return entry.first.first == conn; });
+    std::erase_if(impl_->ladders, [conn](const Ladder& l) { return l.conn == conn; });
 }
 
-void HlParser::parse(const Record& rec, EventSink& sink) {
+const ParsedEvents& HlParser::parse_message(const Record& rec) {
+    ParsedEvents& out = impl_->out;
+    out.clear();
+    impl_->book_coin_known = false;
     try {
-        simdjson::padded_string_view json(rec.payload.data(), rec.payload.size(),
-                                          rec.payload.size() + kPayloadPadding);
-        od::document doc = impl_->parser.iterate(json);
-        std::string_view channel = doc["channel"].get_string();
-        if (channel == "l2") {
-            od::object data = doc["data"].get_object();
-            // {"s": snapshot} or {"c": compressed diff}
-            for (auto field : data) {
-                std::string_view key = field.unescaped_key();
-                if (key == "s") {
-                    impl_->snapshot(rec, field.value().get_object(), sink);
-                } else if (key == "c") {
-                    impl_->diff(rec, field.value().get_string(), sink);
-                }
-            }
-        } else if (channel == "trades") {
-            impl_->trades(rec, doc["data"].get_array(), sink);
-        }
-        // subscriptionResponse, pong, ...: no market state.
-        // l2Book is deliberately not handled: its snapshots would overwrite the
-        // ladder that l2 diffs are applied to.
-    } catch (const simdjson::simdjson_error& e) {
-        sink.on_decode_error({rec.t, rec.conn, e.what()});
-    } catch (const BadField& e) {
-        sink.on_decode_error({rec.t, rec.conn, e.what});
+        impl_->message(rec);
+    } catch (const ScanError& e) {
+        // All or nothing: drop whatever this message produced before the error.
+        const bool had_book_data = out.book_seen;
+        out.clear();
+        if (had_book_data) impl_->invalidate_after_error(rec);
+        out.error = {rec.t, rec.conn, e.what};
+        out.seq.push_back({ParsedEvents::Kind::Error, 0});
     }
+    return out;
 }
 
 }  // namespace babo

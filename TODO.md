@@ -5,6 +5,15 @@ refer to the "How to HFT" guide.
 
 ## Market data
 
+- [x] Staleness measurement (`babodump -s`): local arrival - exchange
+      timestamp for book updates and trades. First numbers (Mac, Croatia,
+      Dec 2026): ~270-310 ms minimum, ~390-450 ms median, p99 ~630-1130 ms.
+      Our clock was within ~14 ms of NTP. The TCP handshake goes to a nearby
+      CDN edge (3.167.19.x, ~8-11 ms round trip), so most of the delay is
+      behind that edge: CDN -> Hyperliquid origin plus Hyperliquid's own
+      pipeline. Re-measure from a server in Tokyo to see how much of it goes
+      away, and compare with Polymarket.
+
 - [ ] **Subscribe to `bbo`** (Hyperliquid best bid/offer). Docs: "sent only if
       the bbo changes on a block". `l2` comes about every 0.5 s; `bbo` may show
       top-of-book changes sooner. Measure which arrives first (step 13).
@@ -50,6 +59,43 @@ refer to the "How to HFT" guide.
 - [ ] Fair price = plain mid for now; try microprice / other venue (10b, 12).
 - [ ] Polymarket price rules (0.01 tick, prices 0.01-0.99) when that venue is
       added: `price_rules()` already falls back to a 0.01 tick.
+
+## Hot-path allocations
+
+- [x] `unconfirmed_`: std::deque (allocates/frees a block every ~64
+      actions) -> fixed ring (`ring.h`); `orders_` capacity reserved.
+- [ ] **Make the l2 book sequential (contiguous memory).** Today each side is
+      a `std::map<Px, Level>`: a tree of separately allocated nodes scattered
+      in memory, a node allocated per new price level and freed on removal
+      (many times a second on BTC). Replace with a fixed, sorted array per
+      side (Hyperliquid: at most 20 levels, best at index 0): insert/remove by
+      shifting a few elements, no allocation, the whole book in a few cache
+      lines. Iteration order stays deterministic. Check with the baseline
+      replays (identical output and digest).
+- [x] Own strict JSON scanner (`json_scan.h`, SWAR string scanning) + CRTP
+      venue parser base (`venue_parser.h`); simdjson removed. Decode-only on
+      mm_old, interleaved vs simdjson: mean 1195 vs 1322 ns, p50 292 vs 333,
+      p99 7.3 vs 8.1 us. Events identical on all recordings (`decode_dump`).
+      All-or-nothing per message; a malformed l2 message invalidates the book.
+- [x] Static dispatch for decoder/parser -> tracker: `EventSink` is a C++20
+      concept, `Decoder::decode` / `HlParser::parse` are templates over the
+      sink. Measured with `build/replay_bench` (mm_old recording, 5 x 30
+      passes): no difference within noise (ws_in update mean ~1.95 us before
+      and after; a virtual call is a few ns next to base64 + zlib + JSON).
+      Kept for type safety (the concept is checked at compile time).
+- [x] Measured hot-path allocations (`babobot_allocs`, `replay_bench`, via a
+      counting operator new + OpenSSL's CRYPTO_set_mem_functions): the state
+      machine thread makes 0 allocations in steady state (book on fixed arrays,
+      order manager scratch reused, text built in stack buffers); our network
+      code makes 0 (reused frame/ciphertext buffers).
+- [ ] **OpenSSL still allocates on the network thread**: TLS 1.3 record
+      decryption (`tls13_cipher` -> `wpacket_intern_init_len`, ~1 per message
+      received) and encrypting each outgoing record (1.2 and 1.3). With TLS 1.2
+      the receive path allocates nothing. Options: cap at TLS 1.2, or give
+      OpenSSL a preallocated pool allocator (CRYPTO_set_mem_functions).
+- [ ] `std::string` in BookKey lookups (`std::string(coin)` per event) and
+      `Order::coin`: within the small-string buffer for coin names (no heap),
+      but a fixed char array would make that independent of the library.
 
 ## Orders
 

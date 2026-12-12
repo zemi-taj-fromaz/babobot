@@ -195,9 +195,8 @@ bool WsClient::feed(std::string& buf, const WsHandler& on_message, std::string& 
     return ok;
 }
 
-std::string WsClient::encode(WsOp op, std::string_view payload) {
-    std::string f;
-    f.reserve(payload.size() + 14);
+void WsClient::encode(WsOp op, std::string_view payload, std::string& f) {
+    f.clear();
     f += char(0x80 | uint8_t(op));  // FIN + opcode; we never fragment
     uint64_t n = payload.size();
     if (n < 126) {
@@ -216,7 +215,6 @@ std::string WsClient::encode(WsOp op, std::string_view payload) {
     RAND_bytes(mask, sizeof mask);
     f.append(reinterpret_cast<char*>(mask), sizeof mask);
     for (size_t i = 0; i < payload.size(); ++i) f += char(payload[i] ^ mask[i & 3]);
-    return f;
 }
 
 }  // namespace babo

@@ -9,10 +9,12 @@
 
 namespace babo {
 
+void format_cloid(const Cloid& c, TextBuf<40>& out) { out.add("0x").add_hex64(c.hi).add_hex64(c.lo); }
+
 std::string format_cloid(const Cloid& c) {
-    char buf[35];
-    std::snprintf(buf, sizeof buf, "0x%016" PRIx64 "%016" PRIx64, c.hi, c.lo);
-    return buf;
+    TextBuf<40> t;
+    format_cloid(c, t);
+    return std::string(t.view());
 }
 
 bool parse_cloid(std::string_view s, Cloid& out) {
@@ -31,18 +33,24 @@ void Action::set_coin(std::string_view c) {
     std::memcpy(coin, c.data(), std::min(c.size(), sizeof coin - 1));
 }
 
+void format_action(const Action& a, ActionText& out) {
+    out.add(a.type == ActionType::Place ? "place" : "cancel");
+    out.add(" venue=").add(venue_name(a.venue));
+    out.add(" cloid=");
+    TextBuf<40> cloid;
+    format_cloid(a.cloid, cloid);
+    out.add(cloid.view());
+    out.add(" coin=").add(a.coin_view());
+    out.add(a.side == Side::Buy ? " side=buy" : " side=sell");
+    out.add(" px=").add_fixed(a.px, kDecimals);
+    out.add(" sz=").add_fixed(a.sz, kDecimals);
+    out.add(" decided_t=").add_int(a.decided_t);
+}
+
 std::string format_action(const Action& a) {
-    std::string s = a.type == ActionType::Place ? "place" : "cancel";
-    s += " venue=";
-    s += venue_name(a.venue);
-    s += " cloid=" + format_cloid(a.cloid);
-    s += " coin=";
-    s += a.coin_view();
-    s += a.side == Side::Buy ? " side=buy" : " side=sell";
-    s += " px=" + format_fixed(a.px);
-    s += " sz=" + format_fixed(a.sz);
-    s += " decided_t=" + std::to_string(a.decided_t);
-    return s;
+    ActionText t;
+    format_action(a, t);
+    return std::string(t.view());
 }
 
 bool parse_action(std::string_view payload, Action& out) {

@@ -29,7 +29,9 @@ const std::vector<Action>& StateMachine::update(const Record& rec) {
                                                      in.order.sz)
                              : tracker_.record_cancel(in.cloid);
         decided_.push_back(a);
-        std::fprintf(out_, "%" PRId64 " decide %s\n", tracker_.now(), format_action(a).c_str());
+        ActionText text;
+        format_action(a, text);
+        std::fprintf(out_, "%" PRId64 " decide %s\n", tracker_.now(), text.c_str());
     }
     return decided_;
 }

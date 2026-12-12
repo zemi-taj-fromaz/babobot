@@ -44,7 +44,9 @@ public:
     // protocol error.
     bool feed(std::string& buf, const WsHandler& on_message, std::string& err);
 
-    static std::string encode(WsOp op, std::string_view payload);
+    // Builds a masked client frame into `out` (cleared first). Pass a reused
+    // buffer: once its capacity covers the largest frame, no allocation.
+    static void encode(WsOp op, std::string_view payload, std::string& out);
 
 private:
     std::string key_;

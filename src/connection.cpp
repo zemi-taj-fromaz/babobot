@@ -32,7 +32,13 @@ std::string errno_str(const char* what, int err) { return std::string(what) + ":
 }  // namespace
 
 Connection::Connection(uint16_t id, Config cfg, SSL_CTX* ctx, EventAppender& log)
-    : id_(id), cfg_(std::move(cfg)), tls_(ctx, cfg_.host), log_(log) {}
+    : id_(id), cfg_(std::move(cfg)), tls_(ctx, cfg_.host), log_(log) {
+    // Reused buffers, reserved up front: reading and sending don't allocate
+    // once they hold the largest message seen.
+    plain_.reserve(256 * 1024);
+    out_.reserve(256 * 1024);
+    frame_.reserve(16 * 1024);
+}
 
 Connection::~Connection() { release_socket(); }
 
@@ -280,7 +286,8 @@ void Connection::send(WsOp op, std::string_view payload) {
     log(EventType::WsOut, payload, op);  // outgoing: logged BEFORE sending
     last_out_mono_ = mono_ns();
 
-    if (!tls_.write(WsClient::encode(op, payload))) {
+    WsClient::encode(op, payload, frame_);  // into a reused buffer
+    if (!tls_.write(frame_)) {
         close("tls write: " + tls_.error_string());
         return;
     }
@@ -288,7 +295,7 @@ void Connection::send(WsOp op, std::string_view payload) {
 }
 
 void Connection::queue_ciphertext() {
-    out_ += tls_.drain_out();
+    tls_.drain_into(out_);
     flush();
 }
 

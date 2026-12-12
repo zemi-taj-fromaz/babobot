@@ -13,6 +13,7 @@
 
 #include "events.h"
 #include "fixed_point.h"
+#include "text_buf.h"
 
 #include <cstdint>
 #include <string>
@@ -32,6 +33,7 @@ struct Cloid {
 };
 
 std::string format_cloid(const Cloid& c);
+void format_cloid(const Cloid& c, TextBuf<40>& out);  // no heap allocation
 bool parse_cloid(std::string_view s, Cloid& out);
 
 enum class ActionType : uint8_t { Place = 1, Cancel = 2 };
@@ -55,6 +57,8 @@ static_assert(std::is_trivially_copyable_v<Action>, "Action must be memcpy-able 
 
 // "place venue=hyperliquid cloid=0x.. coin=BTC side=buy px=45210 sz=0.0003 decided_t=..."
 std::string format_action(const Action& a);
+using ActionText = TextBuf<192>;
+void format_action(const Action& a, ActionText& out);  // no heap allocation (hot paths)
 bool parse_action(std::string_view payload, Action& out);
 
 }  // namespace babo

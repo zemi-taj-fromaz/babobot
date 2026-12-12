@@ -1,41 +1,33 @@
 #include "order_manager.h"
 
 #include <algorithm>
-#include <tuple>
 
 namespace babo {
 
-namespace {
+void OrderManager::plan(const StateTracker& s, const std::vector<DesiredOrder>& wanted, std::vector<Intent>& out) {
+    auto key_of_d = [](const DesiredOrder& d) { return Key{d.venue, d.coin, d.side}; };
+    auto key_of_o = [](const Order& o) { return Key{o.venue, o.coin, o.side}; };
 
-using Key = std::tuple<Venue, std::string, Side>;  // ordered: bids before asks, coins alphabetically
-
-Key key_of(const DesiredOrder& d) { return {d.venue, d.coin, d.side}; }
-Key key_of(const Order& o) { return {o.venue, o.coin, o.side}; }
-
-}  // namespace
-
-void OrderManager::plan(const StateTracker& s, const std::vector<DesiredOrder>& wanted,
-                        std::vector<Intent>& out) const {
     // Every venue/coin/side that is wanted or has a live order, in a fixed order.
-    std::vector<Key> keys;
-    for (const auto& d : wanted) keys.push_back(key_of(d));
+    keys_.clear();
+    for (const auto& d : wanted) keys_.push_back(key_of_d(d));
     for (const auto& o : s.orders()) {
-        if (!is_terminal(o.status)) keys.push_back(key_of(o));
+        if (!is_terminal(o.status)) keys_.push_back(key_of_o(o));
     }
-    std::sort(keys.begin(), keys.end());
-    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    std::sort(keys_.begin(), keys_.end());
+    keys_.erase(std::unique(keys_.begin(), keys_.end()), keys_.end());
 
-    for (const Key& k : keys) {
+    for (const Key& k : keys_) {
         const DesiredOrder* want = nullptr;
         for (const auto& d : wanted) {
-            if (key_of(d) == k) {
+            if (key_of_d(d) == k) {
                 want = &d;
                 break;
             }
         }
         const Order* have = nullptr;
         for (const auto& o : s.orders()) {
-            if (!is_terminal(o.status) && key_of(o) == k) {
+            if (!is_terminal(o.status) && key_of_o(o) == k) {
                 have = &o;
                 break;
             }

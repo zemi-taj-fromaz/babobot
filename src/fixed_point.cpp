@@ -1,5 +1,9 @@
 #include "fixed_point.h"
 
+#include "text_buf.h"
+
+#include <cstring>
+
 namespace babo {
 
 bool parse_fixed(std::string_view s, int64_t& out) {
@@ -42,24 +46,14 @@ bool parse_fixed(std::string_view s, int64_t& out) {
     return true;
 }
 
-std::string format_fixed(int64_t value, int decimals) {
-    int64_t scale = 1;
-    for (int i = 0; i < decimals; ++i) scale *= 10;
-
-    std::string s;
-    uint64_t v = value < 0 ? uint64_t(0) - uint64_t(value) : uint64_t(value);
-    if (value < 0) s += '-';
-    s += std::to_string(v / uint64_t(scale));
-
-    uint64_t frac = v % uint64_t(scale);
-    if (frac != 0) {
-        std::string digits = std::to_string(frac);
-        digits.insert(0, size_t(decimals) - digits.size(), '0');
-        while (digits.back() == '0') digits.pop_back();
-        s += '.';
-        s += digits;
-    }
-    return s;
+FixedText fx(int64_t value, int decimals) {
+    TextBuf<32> t;
+    t.add_fixed(value, decimals);
+    FixedText out;
+    std::memcpy(out.buf, t.c_str(), t.size() + 1);
+    return out;
 }
+
+std::string format_fixed(int64_t value, int decimals) { return fx(value, decimals).c_str(); }
 
 }  // namespace babo

@@ -24,11 +24,14 @@
 #include "decoder.h"
 #include "events.h"
 #include "record.h"
+#include "ring.h"
 #include "strategy.h"
+#include "text_buf.h"
 
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
-#include <deque>
 #include <functional>
 #include <map>
 #include <string>
@@ -75,21 +78,76 @@ struct Order {
     int64_t t_live = 0;  // paper fills only count trades the exchange made after this
 };
 
+// One side of a book: price levels in a fixed, sorted array (contiguous
+// memory), best first. Setting or removing a level shifts a few entries; it
+// never allocates, and a whole side sits in a few cache lines. Hyperliquid
+// sends at most 20 levels per side; kCap leaves room.
 struct Level {
+    Px px = 0;
     Qty sz = 0;
     uint32_t orders = 0;  // 0 = unknown (diffs don't carry order counts)
 };
 
+template <bool Descending>  // bids: highest first; asks: lowest first
+class BookSide {
+public:
+    static constexpr size_t kCap = 64;
+
+    void clear() { n_ = 0; }
+    bool empty() const { return n_ == 0; }
+    size_t size() const { return n_; }
+    const Level& best() const { return levels_[0]; }
+    const Level* begin() const { return levels_.data(); }
+    const Level* end() const { return levels_.data() + n_; }
+
+    // Inserts the level or updates its size. False if the side is full.
+    bool set(Px px, Qty sz, uint32_t orders) {
+        const size_t i = position(px);
+        if (i < n_ && levels_[i].px == px) {
+            levels_[i].sz = sz;
+            levels_[i].orders = orders;
+            return true;
+        }
+        if (n_ == kCap) return false;
+        std::memmove(&levels_[i + 1], &levels_[i], (n_ - i) * sizeof(Level));
+        levels_[i] = Level{px, sz, orders};
+        ++n_;
+        return true;
+    }
+
+    // Removes the level at `px`. False if there is none.
+    bool erase(Px px) {
+        const size_t i = position(px);
+        if (i == n_ || levels_[i].px != px) return false;
+        std::memmove(&levels_[i], &levels_[i + 1], (n_ - i - 1) * sizeof(Level));
+        --n_;
+        return true;
+    }
+
+private:
+    static bool better(Px a, Px b) { return Descending ? a > b : a < b; }
+    // First position whose price is not better than px (a linear scan: at
+    // most a few dozen entries, all in cache).
+    size_t position(Px px) const {
+        size_t i = 0;
+        while (i < n_ && better(levels_[i].px, px)) ++i;
+        return i;
+    }
+
+    std::array<Level, kCap> levels_{};
+    size_t n_ = 0;
+};
+
 struct Book {
-    std::map<Px, Level, std::greater<>> bids;  // begin() = best (highest) bid
-    std::map<Px, Level> asks;                  // begin() = best (lowest) ask
+    BookSide<true> bids;   // best (highest) bid first
+    BookSide<false> asks;  // best (lowest) ask first
     int64_t exch_time_ms = 0;
     bool valid = false;  // false until a snapshot arrives, after a disconnect or a bad diff
     Px last_trade_px = 0;
 
     bool usable() const { return valid && !bids.empty() && !asks.empty(); }
-    Px best_bid() const { return bids.begin()->first; }
-    Px best_ask() const { return asks.begin()->first; }
+    Px best_bid() const { return bids.best().px; }
+    Px best_ask() const { return asks.best().px; }
     Px mid() const { return best_bid() / 2 + best_ask() / 2; }
 };
 using BookKey = std::pair<Venue, std::string>;
@@ -106,7 +164,7 @@ struct SessionConfig {
     MmParams mm;
 };
 
-class StateTracker : private EventSink {
+class StateTracker {
 public:
     explicit StateTracker(std::FILE* out);
 
@@ -133,14 +191,17 @@ public:
     // Fingerprint of the entire state (books, connections, orders, position).
     uint64_t digest() const;
 
+    // Market data, called by the decoder (statically: StateTracker satisfies
+    // the EventSink concept). Public only so the concept can see them; only
+    // the decoder calls them.
+    void on_conn(const ConnEvent& e);
+    void on_book(const BookSnapshot& e);
+    void on_book_delta(const BookDelta& e);
+    void on_book_invalid(const BookInvalid& e);
+    void on_trade(const Trade& e);
+    void on_decode_error(const DecodeError& e);
+
 private:
-    // Market data (EventSink)
-    void on_conn(const ConnEvent& e) override;
-    void on_book(const BookSnapshot& e) override;
-    void on_book_delta(const BookDelta& e) override;
-    void on_book_invalid(const BookInvalid& e) override;
-    void on_trade(const Trade& e) override;
-    void on_decode_error(const DecodeError& e) override;
 
     // Our own records
     void on_session_start(std::string_view payload);
@@ -149,7 +210,7 @@ private:
 
     // Paper mode: simulated exchange responses
     void paper_fill(const Trade& t);
-    std::string pnl_text() const;
+    TextBuf<96> pnl_text() const;
 
     Order* find_order(const Cloid& cloid);
     void print_top(std::string_view coin, const Book& b);
@@ -166,8 +227,14 @@ private:
 
     // Our orders, in the order they were decided. Small, iterated often:
     // a vector is deterministic and cache-friendly; lookup is a linear scan.
-    std::vector<Order> orders_;
-    std::deque<Action> unconfirmed_;  // decided, waiting for their action_out record (FIFO)
+    std::vector<Order> orders_;   // capacity reserved up front, so push_back doesn't allocate
+    // Decided, waiting for their action_out record (FIFO). A fixed ring: no
+    // allocation per decision. Its size is the number of decisions in flight
+    // at once (normally a handful); running full means the networking thread
+    // has stopped logging actions.
+    Ring<Action> unconfirmed_{kMaxUnconfirmed};
+    static constexpr size_t kMaxUnconfirmed = 4096;
+    static constexpr size_t kOrdersReserve = 256;
 
     // Position and cash in the market-made coin, from (paper) fills.
     Qty inventory_ = 0;

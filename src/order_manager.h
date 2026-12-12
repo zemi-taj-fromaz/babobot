@@ -22,6 +22,7 @@
 #include "state_tracker.h"
 #include "strategies.h"
 
+#include <string_view>
 #include <vector>
 
 namespace babo {
@@ -35,7 +36,25 @@ struct Intent {
 
 class OrderManager {
 public:
-    void plan(const StateTracker& state, const std::vector<DesiredOrder>& wanted, std::vector<Intent>& out) const;
+    OrderManager() { keys_.reserve(64); }
+    void plan(const StateTracker& state, const std::vector<DesiredOrder>& wanted, std::vector<Intent>& out);
+
+private:
+    // Every venue/coin/side that is wanted or has a live order. Scratch,
+    // reused between calls (no allocation once warmed up); the coin names
+    // are views into `wanted` and the tracker's orders, valid during plan().
+    struct Key {
+        Venue venue;
+        std::string_view coin;
+        Side side;
+        bool operator<(const Key& o) const {
+            if (venue != o.venue) return venue < o.venue;
+            if (coin != o.coin) return coin < o.coin;
+            return side < o.side;  // bids before asks
+        }
+        bool operator==(const Key& o) const = default;
+    };
+    std::vector<Key> keys_;
 };
 
 }  // namespace babo

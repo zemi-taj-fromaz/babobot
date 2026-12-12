@@ -64,7 +64,7 @@ const char* order_status_name(OrderStatus s) {
     return "unknown";
 }
 
-StateTracker::StateTracker(std::FILE* out) : out_(out) {}
+StateTracker::StateTracker(std::FILE* out) : out_(out) { orders_.reserve(kOrdersReserve); }
 
 void StateTracker::update(const Record& rec) {
     now_ = rec.t;  // time comes from the event, not the clock
@@ -200,8 +200,10 @@ void StateTracker::on_action_logged(std::string_view payload) {
     } else {
         o->status = paper ? OrderStatus::Cancelled : OrderStatus::CancelSent;
     }
+    TextBuf<40> cloid;
+    format_cloid(o->cloid, cloid);
     std::fprintf(out_, "%" PRId64 " %s cloid=%s %s (decision->log %.3f ms)\n", now_,
-                 logged.type == ActionType::Place ? "place_logged" : "cancel_logged", format_cloid(o->cloid).c_str(),
+                 logged.type == ActionType::Place ? "place_logged" : "cancel_logged", cloid.c_str(),
                  order_status_name(o->status), double(now_ - logged.decided_t) / 1e6);
     if (o->status == OrderStatus::Cancelled) {
         orders_.erase(orders_.begin() + (o - orders_.data()));  // done with it
@@ -213,7 +215,7 @@ void StateTracker::on_session_end() {
     for (const auto& [key, b] : books_) levels += b.bids.size() + b.asks.size();
     if (cfg_.policy == Policy::PaperMm) {
         std::fprintf(out_, "%" PRId64 " mm_summary fills=%" PRIu64 " inv=%s %s\n", now_, fills_,
-                     format_fixed(inventory_).c_str(), pnl_text().c_str());
+                     fx(inventory_).c_str(), pnl_text().c_str());
     }
     std::fprintf(out_,
                  "%" PRId64 " session_end digest=%016" PRIx64 " books=%zu levels=%zu conns=%zu orders=%zu "
@@ -255,8 +257,8 @@ void StateTracker::paper_fill(const Trade& t) {
             cash_ += notional;
         }
         std::fprintf(out_, "%" PRId64 " paper_fill %s %s %s @ %s (trade %s) inv=%s %s\n", now_,
-                     o.side == Side::Buy ? "buy" : "sell", cfg_.mm_coin.c_str(), format_fixed(q).c_str(),
-                     format_fixed(o.px).c_str(), format_fixed(t.px).c_str(), format_fixed(inventory_).c_str(),
+                     o.side == Side::Buy ? "buy" : "sell", cfg_.mm_coin.c_str(), fx(q).c_str(),
+                     fx(o.px).c_str(), fx(t.px).c_str(), fx(inventory_).c_str(),
                      pnl_text().c_str());
 
         if (o.filled == o.sz) {
@@ -270,13 +272,15 @@ void StateTracker::paper_fill(const Trade& t) {
 }
 
 // Cash plus inventory marked at the mid (no fees).
-std::string StateTracker::pnl_text() const {
+TextBuf<96> StateTracker::pnl_text() const {
     int64_t mark = cash_;
     const Book* b = book(cfg_.venue, cfg_.mm_coin);
     if (b && !b->bids.empty() && !b->asks.empty()) {
         mark += int64_t(__int128(inventory_) * b->mid() / kScale);
     }
-    return "cash=" + format_fixed(cash_) + " pnl@mid=" + format_fixed(mark);
+    TextBuf<96> t;
+    t.add("cash=").add_fixed(cash_, kDecimals).add(" pnl@mid=").add_fixed(mark, kDecimals);
+    return t;
 }
 
 // ---- market data ----------------------------------------------------------------
@@ -304,8 +308,15 @@ void StateTracker::on_book(const BookSnapshot& e) {
     Book& b = books_[BookKey{e.venue, std::string(e.coin)}];
     b.bids.clear();
     b.asks.clear();
-    for (const auto& l : e.bids) b.bids[l.px] = {l.sz, l.orders};
-    for (const auto& l : e.asks) b.asks[l.px] = {l.sz, l.orders};
+    bool fits = true;
+    for (const auto& l : e.bids) fits = b.bids.set(l.px, l.sz, l.orders) && fits;
+    for (const auto& l : e.asks) fits = b.asks.set(l.px, l.sz, l.orders) && fits;
+    if (!fits) {
+        std::fprintf(out_, "%" PRId64 " %.*s book_overflow snapshot deeper than %zu levels\n", now_,
+                     int(e.coin.size()), e.coin.data(), size_t(BookSide<true>::kCap));
+        b.valid = false;
+        return;
+    }
     b.exch_time_ms = e.exch_time_ms;
     b.valid = true;
     print_top(e.coin, b);
@@ -318,13 +329,15 @@ void StateTracker::on_book_delta(const BookDelta& e) {
 
     auto apply = [&](auto& side, const BookChange& c) {
         if (c.sz == 0) {
-            if (side.erase(c.px) == 0) {
+            if (!side.erase(c.px)) {
                 std::fprintf(out_, "%" PRId64 " %.*s book_inconsistent removed missing level %s\n", now_,
-                             int(e.coin.size()), e.coin.data(), format_fixed(c.px).c_str());
+                             int(e.coin.size()), e.coin.data(), fx(c.px).c_str());
                 b.valid = false;
             }
-        } else {
-            side[c.px] = {c.sz, 0};
+        } else if (!side.set(c.px, c.sz, 0)) {
+            std::fprintf(out_, "%" PRId64 " %.*s book_overflow more than %zu levels\n", now_, int(e.coin.size()),
+                         e.coin.data(), size_t(BookSide<true>::kCap));
+            b.valid = false;
         }
     };
     for (const auto& c : e.changes) {
@@ -354,7 +367,7 @@ void StateTracker::print_top(std::string_view coin, const Book& b) {
     // (bid + ask) / 2 exactly: in units of 10^-9 that is (bid + ask) * 5.
     const int64_t mid_e9 = (bid + ask) * 5;
     std::fprintf(out_, "%" PRId64 " %.*s bid=%s ask=%s mid=%s%s\n", now_, int(coin.size()), coin.data(),
-                 format_fixed(bid).c_str(), format_fixed(ask).c_str(), format_fixed(mid_e9, 9).c_str(),
+                 fx(bid).c_str(), fx(ask).c_str(), fx(mid_e9, 9).c_str(),
                  bid >= ask ? " CROSSED" : "");
 }
 
@@ -389,14 +402,14 @@ uint64_t StateTracker::digest() const {
         h.u64(uint64_t(b.exch_time_ms));
         h.u64(uint64_t(b.last_trade_px));
         h.u64(b.bids.size());
-        for (const auto& [px, l] : b.bids) {
-            h.u64(uint64_t(px));
+        for (const Level& l : b.bids) {
+            h.u64(uint64_t(l.px));
             h.u64(uint64_t(l.sz));
             h.u64(l.orders);
         }
         h.u64(b.asks.size());
-        for (const auto& [px, l] : b.asks) {
-            h.u64(uint64_t(px));
+        for (const Level& l : b.asks) {
+            h.u64(uint64_t(l.px));
             h.u64(uint64_t(l.sz));
             h.u64(l.orders);
         }

@@ -16,13 +16,7 @@ endif()
 find_package(OpenSSL 3 REQUIRED)
 find_package(ZLIB REQUIRED)  # Hyperliquid l2 diffs are deflate-compressed
 
-# simdjson: JSON parser for venue messages (downloaded at configure time).
 include(FetchContent)
-FetchContent_Declare(simdjson
-    URL https://github.com/simdjson/simdjson/archive/refs/tags/v3.10.1.tar.gz
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(simdjson)
 
 # rigtorp/SPSCQueue: header-only single-producer single-consumer queue, used
 # to pass actions from the state machine thread to the networking thread.
@@ -67,7 +61,7 @@ add_library(babo_core STATIC
     ${BABO_REACTOR_BACKEND}
 )
 target_include_directories(babo_core PUBLIC src)
-target_link_libraries(babo_core PUBLIC OpenSSL::SSL OpenSSL::Crypto spscqueue PRIVATE simdjson::simdjson ZLIB::ZLIB)
+target_link_libraries(babo_core PUBLIC OpenSSL::SSL OpenSSL::Crypto spscqueue PRIVATE ZLIB::ZLIB)
 target_compile_options(babo_core PRIVATE ${BABO_WARNINGS})
 
 # Recorder + state machine: connects to Hyperliquid, logs everything, prints mid prices.
@@ -96,3 +90,25 @@ add_executable(reactor_test tests/reactor_test.cpp src/reactor.cpp ${BABO_REACTO
 target_include_directories(reactor_test PRIVATE src)
 target_compile_options(reactor_test PRIVATE ${BABO_WARNINGS} -fsanitize=address,undefined -fno-omit-frame-pointer)
 target_link_options(reactor_test PRIVATE -fsanitize=address,undefined)
+
+# State machine benchmark on a recording (e.g. virtual vs static dispatch).
+add_executable(replay_bench tests/replay_bench.cpp src/alloc_counter.cpp)
+target_link_libraries(replay_bench PRIVATE babo_core)
+target_compile_options(replay_bench PRIVATE ${BABO_WARNINGS})
+
+# Prints every decoded event of a recording (to compare parser versions).
+add_executable(decode_dump tests/decode_dump.cpp)
+target_link_libraries(decode_dump PRIVATE babo_core)
+target_compile_options(decode_dump PRIVATE ${BABO_WARNINGS})
+
+# Hyperliquid parser: strict on malformed input, tolerant of key order/extra fields.
+add_executable(hl_parser_test tests/hl_parser_test.cpp)
+target_link_libraries(hl_parser_test PRIVATE babo_core)
+target_compile_options(hl_parser_test PRIVATE ${BABO_WARNINGS})
+
+# The bot with heap allocation counting per thread (prints steady-state
+# allocations of the networking and state machine threads at exit).
+add_executable(babobot_allocs src/main.cpp src/alloc_counter.cpp)
+target_link_libraries(babobot_allocs PRIVATE babo_core)
+target_compile_definitions(babobot_allocs PRIVATE BABO_COUNT_ALLOCS)
+target_compile_options(babobot_allocs PRIVATE ${BABO_WARNINGS})

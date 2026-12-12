@@ -1,7 +1,7 @@
 #pragma once
 
-// Hyperliquid venue adapter, read side: turns raw ws_in JSON payloads into
-// common events (events.h).
+// Hyperliquid venue parser: turns raw ws_in messages into common events
+// (events.h), reading the bytes in place with our strict scanner (json_scan.h).
 //
 // Channels:
 //   l2      {"s": <snapshot>}  first message after subscribing: full book
@@ -19,32 +19,38 @@
 //    "l": [[{"p","s"}...], [{"p","s"}...]]}     then set these levels
 //                                               (absolute size, new or changed)
 //   Each side holds at most 20 levels.
-// The adapter keeps the previous ladder's prices to turn positions into
+// The parser keeps the previous ladder's prices to turn positions into
 // prices, and emits a price-based BookDelta.
 
 #include "events.h"
 #include "record.h"
+#include "venue_parser.h"
 
+#include <array>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace babo {
 
-class HlParser {
+class HlParser : public VenueParser<HlParser> {
 public:
     HlParser();
     ~HlParser();
     HlParser(const HlParser&) = delete;
     HlParser& operator=(const HlParser&) = delete;
 
-    // `rec.payload` must be followed by kPayloadPadding readable bytes
-    // (LogReader guarantees this), so it can be parsed in place, without a copy.
-    void parse(const Record& rec, EventSink& sink);
+    // The format-specific part (VenueParser calls it).
+    const ParsedEvents& parse_message(const Record& rec);
 
     // Forget per-connection state (book ladders) once a connection is closed.
     void drop_connection(uint16_t conn);
 
 private:
-    struct Impl;  // keeps the large simdjson header out of everyone else's build
+    struct Impl;  // zlib state and buffers stay out of this header
     std::unique_ptr<Impl> impl_;
 };
 

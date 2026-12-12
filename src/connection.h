@@ -97,6 +97,7 @@ private:
     State state_ = State::Resolving;
     std::string plain_;  // decrypted bytes not yet parsed
     std::string out_;    // ciphertext waiting for the socket
+    std::string frame_;  // outgoing WebSocket frame being built (reused)
     size_t out_off_ = 0;
     int64_t state_since_mono_ = 0;
     int64_t last_in_mono_ = 0;
